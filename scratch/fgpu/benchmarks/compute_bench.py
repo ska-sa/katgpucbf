@@ -36,7 +36,7 @@ from katgpucbf.fgpu.output import (
     WindowFunction,
 )
 from katgpucbf.main import parse_dither
-from katgpucbf.profile_utils import replicate_slots
+from katgpucbf.profile_utils import bind_slots, replicate_slots
 from katgpucbf.utils import DitherType
 
 
@@ -173,11 +173,11 @@ def main():
                 slots = ["in", "subsampled"]
             case "pfb_fir":
                 if narrowband_config is not None:
-                    slots = ["subsampled"]
+                    slots = ["subsampled", "fft_in"]
                 else:
-                    slots = ["in"]
+                    slots = ["in", "fft_in"]
             case "fft":
-                slots = ["fft_out"]
+                slots = ["fft_in", "fft_out"]
             case "postproc":
                 slots = ["fft_out", "out"]
             case "all":
@@ -222,7 +222,7 @@ def main():
         for i in range(1, args.passes + 1):
             # Cycle through the different buffers to prevent
             # unwanted caching.
-            fn.bind(**buffers[i % len(buffers)])
+            bind_slots(fn, buffers[i % len(buffers)])
             run()
 
         cc_gb.end_building()

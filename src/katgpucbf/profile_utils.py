@@ -1,5 +1,5 @@
 ################################################################################
-# Copyright (c) 2020-2025, National Research Foundation (SARAO)
+# Copyright (c) 2026, National Research Foundation (SARAO)
 #
 # Licensed under the BSD 3-Clause License (the "License"); you may not use
 # this file except in compliance with the License. You may obtain a copy
@@ -16,18 +16,45 @@
 
 """A collection of utilities for benchmarking/profiling the kernels in katgpucbf."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import overload
 
 import numpy as np
-from katsdpsigproc.abc import AbstractCommandQueue
-from katsdpsigproc.accel import DeviceArray, Operation
+from katsdpsigproc.abc import AbstractCommandQueue, AbstractContext, AbstractDevice
+from katsdpsigproc.accel import AliasIOSlot, DeviceAllocator, DeviceArray, IOSlot, IOSlotBase, Operation
 
 
 def _duplicate(array: DeviceArray, command_queue: AbstractCommandQueue) -> DeviceArray:
     new_array = DeviceArray(array.context, array.shape, array.dtype, array.padded_shape)
     array.copy_region(command_queue, new_array, (), ())
     return new_array
+
+
+def _get_cache_size(device: AbstractDevice) -> int:
+    """Get the cache size of a device.
+
+    This is a wrapper function to make mocking easier.
+    """
+    return device.cache_size
+
+
+def _get_buffer(context: AbstractContext, name: str, slot: IOSlotBase) -> DeviceArray:
+    """Get the buffer bound to a slot of an :cls:`~katsdpsigproc.accel.Operation`.
+
+    This has special handling for alias slots: it will synthesize a 1D byte
+    buffer backed by the raw buffer of the slot.
+    """
+    match slot:
+        case IOSlot():
+            if slot.buffer is None:
+                raise ValueError(f"Slot {name!r} is not bound")
+            return slot.buffer
+        case AliasIOSlot():
+            if slot.raw is None:
+                raise ValueError(f"Slot {name!r} is not bound")
+            return DeviceArray(context, (slot.required_bytes(),), np.uint8, raw=slot.raw)
+        case _:
+            raise TypeError(f"Slot {name!r} has unexpected type {type(slot).__name__}")
 
 
 @overload
@@ -73,7 +100,8 @@ def replicate_slots(
 
     2. Pass `size` as a keyword argument. This specifies a minimum total size
        for the returned buffers (the actual size may be larger due to
-       rounding).
+       rounding). Note that the padding is not considered, on the assumption
+       that it might not be touched and hence might not end up in the cache.
 
     3. Pass `cache_factor` as a keyword argument. The total size of the
        returned buffers will be at least `cache_factor` times the size of the
@@ -89,16 +117,19 @@ def replicate_slots(
     item_size = 0
     if slots is None:
         slots = list(operation.slots)
-    for slot in slots:
-        buffer = operation.buffer(slot)
-        if buffer is None:
-            raise ValueError(f"slot {slot} is not populated")
-        item_size += int(np.prod(buffer.padded_shape)) * buffer.dtype.itemsize
+    for slot_name in slots:
+        slot = operation.slots[slot_name]
+        if isinstance(slot, IOSlot):
+            item_size += int(np.prod(slot.shape)) * slot.dtype.itemsize
+        else:
+            # For alias slots we don't have a single shape, so it is not
+            # practical to determine the unpadded memory footprint.
+            item_size += slot.required_bytes()
     queue = operation.command_queue
     ctx = queue.context
 
     if len(kwargs) > 1:
-        raise TypeError("too many kwargs (pass only one of count and cache_factor)")
+        raise TypeError("too many kwargs (pass only one of count, size and cache_factor)")
 
     if "count" in kwargs:
         count = kwargs["count"]
@@ -108,10 +139,33 @@ def replicate_slots(
         if "size" in kwargs:
             target_size = kwargs["size"]
         else:
-            target_size = int(ctx.device.cache_size * kwargs.get("cache_factor", 2))
+            target_size = int(_get_cache_size(ctx.device) * kwargs.get("cache_factor", 2))
+        if item_size == 0:
+            raise ValueError("slots consume zero bytes")
         count = max(1, (target_size + item_size - 1) // item_size)
 
-    ret = [{slot: operation.buffer(slot) for slot in slots}]
+    ret = [{slot: _get_buffer(ctx, slot, operation.slots[slot]) for slot in slots}]
     for _ in range(count - 1):
         ret.append({slot: _duplicate(ret[0][slot], queue) for slot in slots})
     return ret
+
+
+def bind_slots(operation: Operation, slots: Mapping[str, DeviceArray]) -> None:
+    """Bind buffers to slots of an operation.
+
+    This extends the basic :meth:`katsdpsigproc.accel.Operation.bind` by
+    allowing binding to an alias slot. Note that this can be somewhat
+    inefficient because it will create new
+    :class:`katsdpsigproc.accel.DeviceArray` objects every time (but backed
+    by the existing device memory).
+    """
+    # Not actually used because we're always passing the raw data, but the
+    # interface needs it.
+    allocator = DeviceAllocator(operation.command_queue.context)
+    for name, array in slots.items():
+        slot = operation.slots[name]
+        match slot:
+            case IOSlot():
+                slot.bind(array)
+            case AliasIOSlot():
+                slot.allocate(allocator, raw=array.raw, bind=True)
