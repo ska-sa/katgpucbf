@@ -17,6 +17,7 @@
 ################################################################################
 
 import argparse
+import time
 from fractions import Fraction
 
 import cuda.core
@@ -218,12 +219,20 @@ def main():
         cc_stream = cuda.core.Stream.from_handle(command_queue._pycuda_stream.handle)
         cc_gb = cc_stream.create_graph_builder()
         cc_gb.begin_building(mode="thread_local")
+        timestamps: list[int] = []
 
+        def capture_timestamp():
+            timestamps.append(time.monotonic_ns())
+
+        if args.sem is not None:
+            cc_gb.callback(capture_timestamp)
         for i in range(1, args.passes + 1):
             # Cycle through the different buffers to prevent
             # unwanted caching.
             bind_slots(fn, buffers[i % len(buffers)])
             run()
+            if args.sem is not None and (i + 1) % args.sem == 0:
+                cc_gb.callback(capture_timestamp)
 
         cc_gb.end_building()
         cc_graph = cc_gb.complete()
@@ -234,7 +243,15 @@ def main():
         command_queue.finish()
 
         average = end_marker.time_since(start_marker) / args.passes
-        print(f"{average * 1000:.5f} ms")
+        if args.sem is not None:
+            times = np.diff(timestamps) * 1e-9
+            # Standard error in the mean of elements of times
+            measure_sem = np.std(times, ddof=1) / np.sqrt(len(times))
+            # Standard error in `average`
+            sem = measure_sem / args.sem
+            print(f"{average * 1000:.5f} ± {sem * 1000:.5f} ms")
+        else:
+            print(f"{average * 1000:.5f} ms")
 
 
 if __name__ == "__main__":
