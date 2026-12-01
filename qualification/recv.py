@@ -843,7 +843,9 @@ class TiedArrayResampledVoltageReceiver:
         self.power_int_time: float = cbf.init_sensors[f"{stream_name}.power-int-time"].value
         self.bandwidth: float = cbf.init_sensors[f"{stream_name}.bandwidth"].value
         # usable bandwidth from the V-engine after window function
-        self.pass_bandwidth: float = cbf.init_sensors[f"{stream_name}.pass-bandwidth"].value
+        self.pass_bandwidth: float = cbf.init_sensors[
+            f"{stream_name}.pass-bandwidth"
+        ].value  # TODO: not resampled bandwidth?
         self.n_samples_per_frame: int = cbf.init_sensors[f"{stream_name}.n-samples-per-frame"].value
         self.frame_rate = round(self.bandwidth / self.n_samples_per_frame)
         self.sync_time: float = cbf.init_sensors[f"{stream_name}.sync-time"].value
