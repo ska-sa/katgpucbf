@@ -38,9 +38,9 @@ from test.qualification.test_recv import BasebandVDIFFrame
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
 FRAMESETS_TO_CAPTURE = 10
-SEARCH_TONES = 20
-CAPTURE_SECONDS = 2
-TONE_SPACING_FACTOR = 0.25
+SEARCH_TONES = 32
+CAPTURE_SECONDS = 4
+TONE_SPACING_FACTOR = 0.2
 FRAMES_PER_WINDOW = 100
 
 
@@ -454,14 +454,15 @@ async def test_vlbi_delay_compensation(  # noqa: D103
                     phases[j] = np.angle(
                         np.sum(analyze_signal(pol_samples[pol_i][chan_i], phasors[channel][j], timestamps))
                     )
-                # Phases from np.angle() are wrapped to ±π. Unwrap along this channel
+                # Phases from np.angle() arrapped to ±π. Unwrap along this channel
+                # before calculating the delay, so a slope past ±π stays conte wrapped to ±π. Unwrap along this channel
                 # before calculating the delay, so a slope past ±π stays continuous.
 
                 key = (channel, str(pol))
                 phases_by_thread[key] = phases
         return True, phases_by_thread
 
-    async def measure_delays(description: str) -> dict[tuple[str, str], np.ndarray]:
+    async def measure_delays(description: str, origin: float) -> dict[tuple[str, str], np.ndarray]:
         """Measure each tone from successive dsim period starts and return the delays.
 
         Each measurement begins at a dsim period boundary relative to sync and is
@@ -485,12 +486,6 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             phases_by_thread[key].clear()
             tau_by_thread[key].clear()
         time_converter = TimeConverter(receiver.sync_time, receiver.scale_factor_timestamp)
-        if description == "adjusted":
-            # vlbi-delay does not move steady-state-timestamp, and the previous
-            # capture is still in the socket. Start after the dsim's current time.
-            origin = await cbf.dsim_time()
-        else:
-            origin = time_converter.adc_to_unix(await cbf.steady_state_timestamp())
         min_timestamp = round(time_converter.unix_to_adc(origin))
         async with contextlib.aclosing(receiver.complete_framesets(min_timestamp=min_timestamp)) as framesets_generator:
             collected: list[VDIFFrameset] = []
@@ -534,7 +529,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             pdf_report.detail(f"Lost {windows_lost} windows due to skipped frames.")
         return {key: np.stack(values) for key, values in tau_by_thread.items()}
 
-    async def plot_group_delays(measured: np.ndarray, description: str) -> None:
+    async def plot_group_delays(measured: dict[tuple[str, str], np.ndarray], description: str) -> None:
         """Plot each window's group delay against baseband frequency."""
         delay_figs = {}
         delay_axes = {}
@@ -560,18 +555,23 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             tone_frequencies = frequencies.sel(channel=channel).values
             delay_mhz = (tone_frequencies[:-1] if channel == "low" else tone_frequencies[1:]) * 1e-6
             for pol in receiver.pol_ordering:
-                for tau in measured:
+                series = measured[(channel, str(pol))]
+                for tau in series:
                     delay_axes[channel].plot(delay_mhz, tau * 1e6, marker="o", markersize=3)
                 pdf_report.detail(
                     f"Common delay for {channel} channel {pol} pol ({description}): "
-                    f"{float(np.mean(measured)) * 1e6:.3f} µs."
+                    f"{float(np.mean(series)) * 1e6:.3f} µs."
                 )
             delay_axes[channel].legend()
             await run_async(pdf_report.figure, delay_figs[channel])
 
     await pcc.request("capture-start", receiver.stream_name)
     pdf_report.step("Measure unadjusted delays.")
-    unadjusted_tau = [tau for tau in (await measure_delays("unadjusted")).values()]
+    time_converter = TimeConverter(receiver.sync_time, receiver.scale_factor_timestamp)
+    origin = time_converter.adc_to_unix(await cbf.steady_state_timestamp())
+
+    unadjusted = await measure_delays("unadjusted", origin)
+    unadjusted_tau = list(unadjusted.values())
     with check:
         np.testing.assert_allclose(
             np.mean(unadjusted_tau, axis=0),
@@ -589,7 +589,9 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     pdf_report.step(f"Set vlbi-delay to {-delay * 1e6:.3f} µs, delay expected.")
     await pcc.request("vlbi-delay", receiver.stream_name, -delay)
     await pcc.request("capture-start", receiver.stream_name)
-    adjusted_tau = [tau for tau in (await measure_delays("adjusted")).values()]
+    origin = await cbf.dsim_time()
+    adjusted = await measure_delays("adjusted", origin)
+    adjusted_tau = list(adjusted.values())
     with check:
         np.testing.assert_allclose(
             np.mean(adjusted_tau, axis=0),
@@ -600,8 +602,8 @@ async def test_vlbi_delay_compensation(  # noqa: D103
         pdf_report.detail(
             f"Delays are within {delay_tolerance * 1e6:.3f} µs of the expected delay {delay * 1e6:.3f} µs."
         )
-    await plot_group_delays(np.mean(unadjusted_tau, axis=0), "unadjusted")
-    await plot_group_delays(np.mean(adjusted_tau, axis=0), "adjusted")
+    await plot_group_delays(unadjusted, "unadjusted")
+    await plot_group_delays(adjusted, "adjusted")
 
 
 test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
@@ -611,5 +613,6 @@ test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
     Verified by means of test. Generate {SEARCH_TONES} tones in the passband separated evenly within the linear
     passband. With vlbi-delay at zero, measure each tone over windows of the maximum measurable delay and store
     those delays until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed. Stop capture, set vlbi-delay to the mean of the
-    stored delays, and repeat the measurement. The adjusted delay should be within 10µs of delay set by vlbi-delay.
+    stored delays, and repeat the measurement. The adjusted delay should be within 20µs x narrowband decimation of
+    delay set by vlbi-delay.
     """
