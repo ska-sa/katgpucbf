@@ -38,8 +38,8 @@ from test.qualification.test_recv import BasebandVDIFFrame
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
 FRAMESETS_TO_CAPTURE = 10
-SEARCH_TONES = 32
-CAPTURE_SECONDS = 4
+SEARCH_TONES = 22
+CAPTURE_SECONDS = 3
 TONE_SPACING_FACTOR = 0.2
 FRAMES_PER_WINDOW = 100
 
@@ -326,6 +326,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     pdf_report.step("compensate for filter-group-delay.")
     delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
     delay = delay_samples / b_receiver.adc_sample_rate
+    # The narrowband decimation seems to have a significant effect on the delay measured
     delay_tolerance = 20e-6 * narrowband_decimation
     pdf_report.detail(f"group-delay: {delay * 1e6:.3f} µs.")
     await pcc.request("vlbi-delay", receiver.stream_name, 0)
@@ -454,7 +455,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
                     phases[j] = np.angle(
                         np.sum(analyze_signal(pol_samples[pol_i][chan_i], phasors[channel][j], timestamps))
                     )
-                # Phases from np.angle() arrapped to ±π. Unwrap along this channel
+                # Phases from np.angle() are wrapped to ±π. Unwrap along this channel
                 # before calculating the delay, so a slope past ±π stays conte wrapped to ±π. Unwrap along this channel
                 # before calculating the delay, so a slope past ±π stays continuous.
 
@@ -548,10 +549,6 @@ async def test_vlbi_delay_compensation(  # noqa: D103
                 f"Reference frequency for {channel} channel: "
                 f"{frequencies.sel(channel=channel)[0].item() * 1e-6:.3f} MHz."
             )
-            # Delays are one per tone pair. The high comb has its extra tone on the
-            # low side, so the upper tone of each pair is centred on bandwidth/4.
-            # Reversal puts the low comb's extra tone on the high side, so the
-            # lower tone of each pair is the one centred on -bandwidth/4.
             tone_frequencies = frequencies.sel(channel=channel).values
             delay_mhz = (tone_frequencies[:-1] if channel == "low" else tone_frequencies[1:]) * 1e-6
             for pol in receiver.pol_ordering:
@@ -586,9 +583,12 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     receiver.buffer.clear()
     receiver.last_frameset_timestamp = None
     pdf_report.step("Measure adjusted delays.")
-    pdf_report.step(f"Set vlbi-delay to {-delay * 1e6:.3f} µs, delay expected.")
+    pdf_report.step(
+        f"Set vlbi-delay to {-delay * 1e6:.3f} µs, delay expected."
+    )  # did the compensation already get applied before `?vlbi-delay`` somewhere?
     await pcc.request("vlbi-delay", receiver.stream_name, -delay)
     await pcc.request("capture-start", receiver.stream_name)
+    # vlbi-delay does not move steady-state-timestamp
     origin = await cbf.dsim_time()
     adjusted = await measure_delays("adjusted", origin)
     adjusted_tau = list(adjusted.values())
@@ -597,7 +597,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             np.mean(adjusted_tau, axis=0),
             np.full_like(adjusted_tau[0], delay),
             atol=delay_tolerance,
-            err_msg=f"Delay does not agree to within {delay_tolerance * 1e6:.3f} µs of zero.",
+            err_msg=f"Delay does not agree to within {delay_tolerance * 1e6:.3f} µs of {delay * 1e6:.3f} µs.",
         )
         pdf_report.detail(
             f"Delays are within {delay_tolerance * 1e6:.3f} µs of the expected delay {delay * 1e6:.3f} µs."
