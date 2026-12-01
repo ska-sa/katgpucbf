@@ -50,6 +50,21 @@ gpu = [
     "vkgdr",
 ]
 
+cuda12 = ["cupy-cuda12x"]
+cuda13 = ["cupy-cuda13x"]
+
+[project.scripts]
+fgpu = "katgpucbf.fgpu.main:main"
+xbgpu = "katgpucbf.xbgpu.main:main"
+vgpu = "katgpucbf.vgpu.main:main"
+dsim = "katgpucbf.dsim.main:main"
+fsim = "katgpucbf.fsim.main:main"
+
+[project.urls]
+Homepage = "https://github.com/ska-sa/katgpucbf"
+Documentation = "https://katgpucbf.readthedocs.io"
+
+[dependency-groups]
 doc = [
     "matplotlib",
     "sphinx<9",  # Until https://github.com/sphinx-doc/sphinx/issues/14223 is fixed
@@ -62,6 +77,9 @@ doc = [
 ]
 
 test = [
+    # TODO scratch/benchmarks/test/test_get_nearest_slope.py doesn't use
+    # asyncssh at runtime, but it sucks in modules that need it.
+    "asyncssh",
     "async-solipsism>=0.6",
     "baseband",
     "katsdpsigproc[CUDA]",
@@ -69,10 +87,17 @@ test = [
     "pytest>=8",
     "pytest-asyncio>=1.4.0",
     "pytest-check>=2.9.1",
-    "pytest-custom_exit_code",
+    "pytest-cov",
     "pytest-mock",
     "pytest-reportlog",
-    "prometheus_api_client"
+    "prometheus_api_client",
+]
+
+ci = [
+    "pre-commit",
+    "pytest-custom_exit_code",
+    "pytest-xdist",
+    "uv",
 ]
 
 qualification = [
@@ -84,24 +109,39 @@ qualification = [
     "pytest",
     "pytest-asyncio",
     "pytest-check>=2.9.1",
+    # Only strictly needed by Jenkins, but not worth splitting out yet another group for
     "pytest-custom_exit_code",
     "pytest-reportlog",
 ]
 
-copy-mk = [
+scratch-benchmarks = [
+    "asyncssh",
+]
+
+scratch-benchmarks-fit = [
+    "pandas",
+    "statsmodels",
+]
+
+scratch-copy-mk = [
     "katportalclient",
 ]
 
-[project.scripts]
-fgpu = "katgpucbf.fgpu.main:main"
-xbgpu = "katgpucbf.xbgpu.main:main"
-vgpu = "katgpucbf.vgpu.main:main"
-dsim = "katgpucbf.dsim.main:main"
-fsim = "katgpucbf.fsim.main:main"
+scratch-ingest = [
+    "zarr",
+]
 
-[project.urls]
-Homepage = "https://github.com/ska-sa/katgpucbf"
-Documentation = "https://katgpucbf.readthedocs.io"
+scratch-plot = [
+    "matplotlib",
+]
+
+scratch-all = [
+    {include-group = "scratch-benchmarks"},
+    {include-group = "scratch-benchmarks-fit"},
+    {include-group = "scratch-copy-mk"},
+    {include-group = "scratch-ingest"},
+    {include-group = "scratch-plot"},
+]
 
 [tool.setuptools_scm]
 
