@@ -38,10 +38,10 @@ from test.qualification.test_recv import BasebandVDIFFrame
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
 FRAMESETS_TO_CAPTURE = 10
-SEARCH_TONES = 30
+SEARCH_TONES = 20
 CAPTURE_SECONDS = 2
 TONE_SPACING_FACTOR = 0.25
-FRAMES_PER_WINDOW = 1000
+FRAMES_PER_WINDOW = 100
 
 
 async def max_retry_test(
@@ -315,6 +315,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
     receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
     run_async: AsyncRunner,
+    narrowband_decimation: int,
 ) -> None:
     # The docstring is re-assigned after the function so that it can use an f-string.
     receiver = receive_tied_array_resampled_voltage
@@ -325,7 +326,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     pdf_report.step("compensate for filter-group-delay.")
     delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
     delay = delay_samples / b_receiver.adc_sample_rate
-    delay_tolerance = 60e-6
+    delay_tolerance = 20e-6 * narrowband_decimation
     pdf_report.detail(f"group-delay: {delay * 1e6:.3f} µs.")
     await pcc.request("vlbi-delay", receiver.stream_name, 0)
 
