@@ -90,7 +90,7 @@ test = [
     "pytest-cov",
     "pytest-mock",
     "pytest-reportlog",
-    "prometheus_api_client",
+    "prometheus-api-client",
 ]
 
 ci = [
