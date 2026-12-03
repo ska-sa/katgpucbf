@@ -50,6 +50,11 @@ gpu = [
     "vkgdr",
 ]
 
+benchmark = [
+    "katsdpsigproc[CUDA]",
+    "cuda-python",
+]
+
 cuda12 = ["cupy-cuda12x"]
 cuda13 = ["cupy-cuda13x"]
 
