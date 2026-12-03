@@ -89,7 +89,7 @@ pipeline {
         sh 'echo "setuptools<78" >> constrain-setuptools.txt'
         sh 'pip install --build-constraint constrain-setuptools.txt pylatex'
         sh 'pip install -r qualification/requirements.txt'
-        sh 'pip install --no-deps ".[qualification]" && pip check'
+        sh 'pip install --no-deps . && pip check'
       }
     }
 
