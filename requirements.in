@@ -1,2 +1,0 @@
-psutil  # Gives more accurate dask.system.CPU_COUNT
-cupy-cuda13x  # Not listed in package metadata because CUDA version is unknown

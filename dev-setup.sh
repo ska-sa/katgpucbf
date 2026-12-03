@@ -26,10 +26,10 @@ fi
 pip install --upgrade pip # stops pip from complaining
 pip install -c requirements-dev.txt wheel # Makes the process a bit slicker.
 echo "Installing requirements for running and development"
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements-dev.txt
 
 echo "Installing module in editable mode for development"
-pip install -e '.[test,doc]'
+pip install -e '.'
 
 echo "Building documentation for your convenience"
 make -C doc html
