@@ -40,7 +40,7 @@ from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltag
 FRAMESETS_TO_CAPTURE = 10
 SEARCH_TONES = 20
 CAPTURE_SECONDS = 2
-TONE_SPACING_FACTOR = 0.25
+TONE_SPACING_FACTOR_LIST = [0.25, 0.33, 0.555, 0.885]
 FRAMESETS_PER_WINDOW = 200
 
 
@@ -299,17 +299,16 @@ def seek_thread_samples(
     return [samples[start : start + n_samples] for samples in thread_samples]
 
 
-@pytest.mark.name("VLBI group delay compensation")
-@pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
-async def test_vlbi_delay_compensation(  # noqa: D103
+async def measure_delay_compensation(
+    tone_spacing_factor: float,
     pdf_report: Reporter,
     cbf: CBFRemoteControl,
     receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
     receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
     run_async: AsyncRunner,
-    narrowband_decimation: int,
 ) -> None:
-    # The docstring is re-assigned after the function so that it can use an f-string.
+    """Measure group delay for one tone spacing, as a fraction of a channel."""
+    pdf_report.step(f"Tone spacing factor {tone_spacing_factor}.")
     receiver = receive_tied_array_resampled_voltage
     # TODO(NGC-2186): Refactor `compute_tone_gain` away from the receiver to a utility function.
     b_receiver = receive_tied_array_channelised_voltage
@@ -324,7 +323,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     dsim_period = int(cbf.init_sensors[f"{dsim_names[0]}.max-period"].value)
     # dsim_resolution = b_receiver.adc_sample_rate / dsim_period
     channel_bandwidth = b_receiver.bandwidth / b_receiver.n_chans
-    tone_spacing = channel_bandwidth * TONE_SPACING_FACTOR
+    tone_spacing = channel_bandwidth * tone_spacing_factor
     tone_spacing = tone_spacing
     # A phase step wraps at ±π, so one group-delay step can measure up to half a cycle.
     measurement_max_delay = 1 / (2 * tone_spacing)
@@ -350,7 +349,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     assert tone_offsets[-1] - tone_offsets[0] < receiver.pass_bandwidth / 2, "the tones must be inside the passband"
     # Shift every tone off the nominal grid. A tone on a fraction of the sample
     # rate keeps a coherent phase error that grows with the window.
-    tone_offsets = tone_offsets + 0.2 * tone_spacing
+    tone_offsets = tone_offsets + 0.01 * tone_spacing
     low_frequencies = b_receiver.centre_frequency - tone_offsets[::-1]
     high_frequencies = b_receiver.centre_frequency + tone_offsets
     closest_distance = math.inf
@@ -371,8 +370,8 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     n_injected = SEARCH_TONES * 2
     assert len(cbf.dsim_names) == 1
     amplitude = 0.9 / (n_injected)
-    # with TONE_SPACING_FACTOR < 1 we can have multiple tones per channel.
-    gain = b_receiver.compute_tone_gain(amplitude, 80 * min(1, TONE_SPACING_FACTOR))
+    # with tone_spacing_factor < 1 we can have multiple tones per channel.
+    gain = b_receiver.compute_tone_gain(amplitude, 80 * min(1, tone_spacing_factor))
 
     pdf_report.step("Setup dsim signals and gains.")
     pdf_report.detail(
@@ -602,14 +601,42 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     with check:
         np.testing.assert_allclose(
             np.mean(adjusted_tau, axis=0),
-            np.full_like(adjusted_tau[0], delay),
+            np.full_like(adjusted_tau[0], delay),  # todo:
             atol=delay_tolerance,
             err_msg=f"Delay does not agree to within {delay_tolerance * 1e6:.3f} µs of {delay * 1e6:.3f} µs.",
         )
         pdf_report.detail(
             f"Delays are within {delay_tolerance * 1e6:.3f} µs of the expected delay {delay * 1e6:.3f} µs."
         )
-    await plot_group_delays(adjusted, f"vlbi-delay set to {delay * 1e6:.3f} µs")
+    await plot_group_delays(adjusted, f"vlbi-delay set to {-delay * 1e6:.3f} µs")
+
+
+@pytest.mark.name("VLBI group delay compensation")
+@pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
+async def test_vlbi_delay_compensation(  # noqa: D103
+    pdf_report: Reporter,
+    cbf: CBFRemoteControl,
+    receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
+    receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
+    run_async: AsyncRunner,
+    narrowband_decimation: int,
+) -> None:
+    # The docstring is re-assigned after the function so that it can use an f-string.
+    receiver = receive_tied_array_resampled_voltage
+    for index, tone_spacing_factor in enumerate(TONE_SPACING_FACTOR_LIST):
+        if index:
+            # The previous spacing left capture running. vlbi-delay is rejected until it stops.
+            await cbf.product_controller_client.request("capture-stop", receiver.stream_name)
+            receiver.buffer.clear()
+            receiver.last_frameset_timestamp = None
+        await measure_delay_compensation(
+            tone_spacing_factor,
+            pdf_report,
+            cbf,
+            receiver,
+            receive_tied_array_channelised_voltage,
+            run_async,
+        )
 
 
 test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
