@@ -38,10 +38,10 @@ from test.qualification.test_recv import BasebandVDIFFrame
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
 FRAMESETS_TO_CAPTURE = 10
-SEARCH_TONES = 22
-CAPTURE_SECONDS = 3
-TONE_SPACING_FACTOR = 0.2
-FRAMES_PER_WINDOW = 100
+SEARCH_TONES = 20
+CAPTURE_SECONDS = 2
+TONE_SPACING_FACTOR = 0.25
+FRAMESETS_PER_WINDOW = 200
 
 
 async def max_retry_test(
@@ -299,14 +299,6 @@ def seek_thread_samples(
     return [samples[start : start + n_samples] for samples in thread_samples]
 
 
-def analyze_signal(data: np.ndarray, phasor: np.complex128, time: np.ndarray) -> np.ndarray:
-    """Analyze a signal at a given tone frequency."""
-    samples = data.reshape(-1)
-    assert len(samples) == len(time)
-    analytical_signal = samples * phasor
-    return analytical_signal
-
-
 @pytest.mark.name("VLBI group delay compensation")
 @pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
 async def test_vlbi_delay_compensation(  # noqa: D103
@@ -323,30 +315,24 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     b_receiver = receive_tied_array_channelised_voltage
     pcc = cbf.product_controller_client
     # filter-group-delay is in ADC samples; vlbi-delay is in seconds.
-    pdf_report.step("compensate for filter-group-delay.")
     delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
     delay = delay_samples / b_receiver.adc_sample_rate
     # The narrowband decimation seems to have a significant effect on the delay measured
-    delay_tolerance = 20e-6 * narrowband_decimation
-    pdf_report.detail(f"group-delay: {delay * 1e6:.3f} µs.")
-    await pcc.request("vlbi-delay", receiver.stream_name, 0)
+    delay_tolerance = 20e-6
 
-    # Use flat response bandwidth reported from the receiver rather than `pass_bandwidth` from conftest.
-    # ``bandwidth`` already includes the decimation, so one channel is ``bandwidth / n_chans``.
     dsim_names = cbf.dsim_names
     dsim_period = int(cbf.init_sensors[f"{dsim_names[0]}.max-period"].value)
-    dsim_resolution = b_receiver.adc_sample_rate / dsim_period
-    pdf_report.detail(f"Resolution is {dsim_resolution:.6f} Hz.")
+    # dsim_resolution = b_receiver.adc_sample_rate / dsim_period
     channel_bandwidth = b_receiver.bandwidth / b_receiver.n_chans
     tone_spacing = channel_bandwidth * TONE_SPACING_FACTOR
-    tone_spacing = tone_spacing - (tone_spacing % dsim_resolution)
+    tone_spacing = tone_spacing
     # A phase step wraps at ±π, so one group-delay step can measure up to half a cycle.
     measurement_max_delay = 1 / (2 * tone_spacing)
     assert measurement_max_delay > abs(delay), "maximum measurement delay must be larger than vlbi-delay"
-    assert 1 / FRAMES_PER_WINDOW * receiver.frame_rate > 100 * measurement_max_delay, (
+    assert 1 / FRAMESETS_PER_WINDOW * receiver.frame_rate > 100 * measurement_max_delay, (
         "Time of captured window must be much larger than the maximum delay measurable by the tones."
     )
-    frames_per_measurement = max(math.ceil(receiver.frame_rate * measurement_max_delay * 2), FRAMES_PER_WINDOW)
+    frames_per_measurement = max(math.ceil(receiver.frame_rate * measurement_max_delay * 2), FRAMESETS_PER_WINDOW)
     receiver_sample_rate = receiver.frame_rate * receiver.n_samples_per_frame
     n_samples = frames_per_measurement * receiver.n_samples_per_frame
     # One dsim period is not an integer number of VLBI samples. Take the next
@@ -354,35 +340,63 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     samples_per_dsim_period = dsim_period * receiver_sample_rate / receiver.scale_factor_timestamp
     n_dsim_periods = math.ceil(n_samples / samples_per_dsim_period)
     n_samples = round(n_dsim_periods * samples_per_dsim_period)
+    # A window of the resampled time signal resolves frequencies down to one cycle over its length.
+    frequency_resolution = receiver_sample_rate / n_samples
+    assert tone_spacing >= frequency_resolution, (
+        "tone spacing is smaller than the frequency resolution of the resampled window"
+    )
     # Channel centres are located at quarter the bandwidth from the receiver centre frequency.
     tone_offsets = b_receiver.bandwidth / 4 + (np.arange(SEARCH_TONES) - SEARCH_TONES // 2) * tone_spacing
     assert tone_offsets[-1] - tone_offsets[0] < receiver.pass_bandwidth / 2, "the tones must be inside the passband"
+    # Shift every tone off the nominal grid. A tone on a fraction of the sample
+    # rate keeps a coherent phase error that grows with the window.
+    tone_offsets = tone_offsets + 0.2 * tone_spacing
     low_frequencies = b_receiver.centre_frequency - tone_offsets[::-1]
     high_frequencies = b_receiver.centre_frequency + tone_offsets
+    closest_distance = math.inf
+    closest_baseband = 0.0
+    closest_fraction = 0.0
+    for freq in (*low_frequencies, *high_frequencies):
+        baseband = sideband_tone_frequency(float(freq), b_receiver.centre_frequency, receiver_sample_rate)
+        if baseband <= 0:
+            continue
+        power = max(1, round(math.log2(receiver_sample_rate / baseband)))
+        nearest = receiver_sample_rate / 2**power
+        distance = abs(baseband - nearest)
+        if distance < closest_distance:
+            closest_distance = distance
+            closest_baseband = baseband
+            closest_fraction = nearest
     assert len(low_frequencies) == len(high_frequencies), "the number of low and high frequencies must be equal"
     n_injected = SEARCH_TONES * 2
-
     assert len(cbf.dsim_names) == 1
-    pdf_report.step("Set Antenna Channelised Voltage gains.")
     amplitude = 0.9 / (n_injected)
-    gain = b_receiver.compute_tone_gain(amplitude, 100)  # assuming single tone per channel maximum
+    # with TONE_SPACING_FACTOR < 1 we can have multiple tones per channel.
+    gain = b_receiver.compute_tone_gain(amplitude, 80 * min(1, TONE_SPACING_FACTOR))
+
+    pdf_report.step("Setup dsim signals and gains.")
+    pdf_report.detail(
+        f"Closest tone to a power-of-two fraction of the sample rate is {closest_baseband * 1e-6:.6f} MHz, "
+        f"{closest_distance:.3f} Hz from {closest_fraction * 1e-6:.6f} MHz."
+    )
+    low_signal = " + ".join(f"cw({amplitude}, {freq})" for freq in low_frequencies)
+    high_signal = " + ".join(f"cw({amplitude}, {freq})" for freq in high_frequencies)
+    dsim_signals = f"signal={low_signal} + {high_signal}; signal;signal;"
+    async with asyncio.TaskGroup() as tg:
+        pdf_report.detail(f"Searching for phase in {n_injected} frequencies every {tone_spacing * 1e-3:.3f} kHz.")
+        for dsim_name in dsim_names:
+            tg.create_task(pcc.request("dsim-signals", dsim_name, dsim_signals))
+        tg.create_task(cbf.product_controller_client.request("gain-all", "antenna-channelised-voltage", 0))
+        tg.create_task(cbf.product_controller_client.request("gain-all", "wideband-antenna-channelised-voltage", 0))
+        pdf_report.detail(f"group-delay: {delay * 1e6:.3f} µs.")
+        tg.create_task(pcc.request("vlbi-delay", receiver.stream_name, 0))
+
     pdf_report.detail(
         f"Setting gain for {len(b_receiver.input_labels)} antenna-channelised-voltage streams to {gain:.3f}."
     )
-    await cbf.product_controller_client.request("gain-all", "antenna-channelised-voltage", 0)
-    await cbf.product_controller_client.request("gain-all", "wideband-antenna-channelised-voltage", 0)
-
     await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[0], gain)
     await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[1], gain)
 
-    pdf_report.step("Set dsim signals to search for phase in frequencies.")
-    pdf_report.detail(f"Searching for phase in {n_injected} frequencies every {tone_spacing * 1e-3:.3f} kHz.")
-    low_signal = f"multicw({len(low_frequencies)}, {amplitude}, 0, {low_frequencies[0]}, {tone_spacing})"
-    high_signal = f"multicw({len(high_frequencies)}, {amplitude}, 0, {high_frequencies[0]}, {tone_spacing})"
-    dsim_signals = f"signal={low_signal} + {high_signal}; signal;signal;"
-    async with asyncio.TaskGroup() as tg:
-        for dsim_name in dsim_names:
-            tg.create_task(pcc.request("dsim-signals", dsim_name, dsim_signals))
     channels_keys = ["high", "low"]
     n_pols = len(receiver.pol_ordering)
     frequencies = xr.DataArray(
@@ -408,7 +422,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     assert receiver.n_chans == frequencies.sizes["channel"]
     timestamps = np.arange(n_samples) / receiver_sample_rate
     phasors = {
-        channel: [np.exp(1j * 2 * np.pi * tone * timestamps) for tone in tone_channels.sel(channel=channel).values]
+        channel: np.exp(1j * 2 * np.pi * tone_channels.sel(channel=channel).values[:, np.newaxis] * timestamps)
         for channel in channels_keys
     }
     basebands_factor = {
@@ -429,11 +443,12 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             key: np.zeros(SEARCH_TONES)
             for key in [(channel, str(pol)) for channel in channels_keys for pol in receiver.pol_ordering]
         }
-        skipped = [  # only care about frames skipped inside the window
-            framesets[i + 1].timestamp.linear - framesets[i].timestamp.linear - 1 for i in range(len(framesets) - 1)
-        ]
-        n_skipped = sum(skipped)
-        if n_skipped > 0:
+        skipped = np.array(
+            [  # only care about frames skipped inside the window
+                framesets[i + 1].timestamp.linear - framesets[i].timestamp.linear - 1 for i in range(len(framesets) - 1)
+            ]
+        )
+        if np.any(skipped > 0):
             return False, None
 
         thread_samples = seek_thread_samples(
@@ -450,20 +465,12 @@ async def test_vlbi_delay_compensation(  # noqa: D103
 
         for chan_i, channel in enumerate(channels_keys):
             for pol_i, pol in enumerate(receiver.pol_ordering):
-                phases = np.zeros(SEARCH_TONES)
-                for j in range(SEARCH_TONES):
-                    phases[j] = np.angle(
-                        np.sum(analyze_signal(pol_samples[pol_i][chan_i], phasors[channel][j], timestamps))
-                    )
-                # Phases from np.angle() are wrapped to ±π. Unwrap along this channel
-                # before calculating the delay, so a slope past ±π stays conte wrapped to ±π. Unwrap along this channel
-                # before calculating the delay, so a slope past ±π stays continuous.
-
-                key = (channel, str(pol))
-                phases_by_thread[key] = phases
+                samples = np.reshape(pol_samples[pol_i][chan_i], -1)
+                # One row per tone, so this is the coherent sum against every phasor.
+                phases_by_thread[(channel, str(pol))] = np.angle(phasors[channel] @ samples)
         return True, phases_by_thread
 
-    async def measure_delays(description: str, origin: float) -> dict[tuple[str, str], np.ndarray]:
+    async def measure_delays(origin: float) -> dict[tuple[str, str], np.ndarray]:
         """Measure each tone from successive dsim period starts and return the delays.
 
         Each measurement begins at a dsim period boundary relative to sync and is
@@ -477,10 +484,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
         phases_by_thread: dict[tuple[str, str], list[np.ndarray]] = {
             key: [] for key in [(channel, str(pol)) for channel in channels_keys for pol in receiver.pol_ordering]
         }
-        pdf_report.step(
-            f"Measure {n_samples} samples from each dsim period start "
-            f"until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed ({description})."
-        )
+        pdf_report.step(f"Measure from dsim period start until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed.")
         elapsed = 0.0
         windows_lost = 0
         for key in phases_by_thread:
@@ -531,7 +535,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
         return {key: np.stack(values) for key, values in tau_by_thread.items()}
 
     async def plot_group_delays(measured: dict[tuple[str, str], np.ndarray], description: str) -> None:
-        """Plot each window's group delay against baseband frequency."""
+        """Plot the mean group delay and the standard deviation across windows."""
         delay_figs = {}
         delay_axes = {}
         for channel in channels_keys:
@@ -540,24 +544,26 @@ async def test_vlbi_delay_compensation(  # noqa: D103
             delay_axes[channel].set_xlabel("Baseband frequency (MHz)")
             delay_axes[channel].set_ylabel("Delay (µs)")
             delay_axes[channel].set_title(f"Group delay ({channel}, {description})")
+            delay_axes[channel].ticklabel_format(axis="x", useOffset=False, style="plain")
             centre_sign = 1 if channel == "high" else -1
             channel_centre_mhz = (b_receiver.centre_frequency + centre_sign * b_receiver.bandwidth / 4) * 1e-6
+            pdf_report.detail(f"Centre frequency for {channel} channel: {channel_centre_mhz:.3f} MHz.")
             delay_axes[channel].axvline(channel_centre_mhz, linestyle=":", color="black", label="Centre")
 
         for channel in channels_keys:
-            pdf_report.detail(
-                f"Reference frequency for {channel} channel: "
-                f"{frequencies.sel(channel=channel)[0].item() * 1e-6:.3f} MHz."
-            )
             tone_frequencies = frequencies.sel(channel=channel).values
-            delay_mhz = (tone_frequencies[:-1] if channel == "low" else tone_frequencies[1:]) * 1e-6
+            # Each delay is the step between a tone and the next one.
+            delay_mhz = (tone_frequencies[:-1] + tone_frequencies[1:]) / 2 * 1e-6
             for pol in receiver.pol_ordering:
                 series = measured[(channel, str(pol))]
-                for tau in series:
-                    delay_axes[channel].plot(delay_mhz, tau * 1e6, marker="o", markersize=3)
-                pdf_report.detail(
-                    f"Common delay for {channel} channel {pol} pol ({description}): "
-                    f"{float(np.mean(series)) * 1e6:.3f} µs."
+                tau = np.mean(series, axis=0)
+                deviation = np.std(series, axis=0, ddof=1) if series.shape[0] > 1 else np.zeros_like(tau)
+                line = delay_axes[channel].plot(delay_mhz, tau * 1e6, marker="o", markersize=3)
+                delay_axes[channel].vlines(
+                    delay_mhz,
+                    (tau - deviation) * 1e6,
+                    (tau + deviation) * 1e6,
+                    colors=line[0].get_color(),
                 )
             delay_axes[channel].legend()
             await run_async(pdf_report.figure, delay_figs[channel])
@@ -567,7 +573,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     time_converter = TimeConverter(receiver.sync_time, receiver.scale_factor_timestamp)
     origin = time_converter.adc_to_unix(await cbf.steady_state_timestamp())
 
-    unadjusted = await measure_delays("unadjusted", origin)
+    unadjusted = await measure_delays(origin)
     unadjusted_tau = list(unadjusted.values())
     with check:
         np.testing.assert_allclose(
@@ -582,15 +588,16 @@ async def test_vlbi_delay_compensation(  # noqa: D103
     await pcc.request("capture-stop", receiver.stream_name)
     receiver.buffer.clear()
     receiver.last_frameset_timestamp = None
+    await plot_group_delays(unadjusted, "vlbi-delay set to zero")
+
     pdf_report.step("Measure adjusted delays.")
-    pdf_report.step(
-        f"Set vlbi-delay to {-delay * 1e6:.3f} µs, delay expected."
-    )  # did the compensation already get applied before `?vlbi-delay`` somewhere?
+    pdf_report.step(f"Set vlbi-delay to {-delay * 1e6:.3f} µs, delay expected.")
+
     await pcc.request("vlbi-delay", receiver.stream_name, -delay)
     await pcc.request("capture-start", receiver.stream_name)
     # vlbi-delay does not move steady-state-timestamp
     origin = await cbf.dsim_time()
-    adjusted = await measure_delays("adjusted", origin)
+    adjusted = await measure_delays(origin)
     adjusted_tau = list(adjusted.values())
     with check:
         np.testing.assert_allclose(
@@ -602,8 +609,7 @@ async def test_vlbi_delay_compensation(  # noqa: D103
         pdf_report.detail(
             f"Delays are within {delay_tolerance * 1e6:.3f} µs of the expected delay {delay * 1e6:.3f} µs."
         )
-    await plot_group_delays(unadjusted, "unadjusted")
-    await plot_group_delays(adjusted, "adjusted")
+    await plot_group_delays(adjusted, f"vlbi-delay set to {delay * 1e6:.3f} µs")
 
 
 test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
@@ -613,6 +619,5 @@ test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
     Verified by means of test. Generate {SEARCH_TONES} tones in the passband separated evenly within the linear
     passband. With vlbi-delay at zero, measure each tone over windows of the maximum measurable delay and store
     those delays until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed. Stop capture, set vlbi-delay to the mean of the
-    stored delays, and repeat the measurement. The adjusted delay should be within 20µs x narrowband decimation of
-    delay set by vlbi-delay.
+    stored delays, and repeat the measurement. The adjusted delay should be within 20µs of delay set by vlbi-delay.
     """
