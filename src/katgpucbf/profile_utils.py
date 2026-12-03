@@ -16,9 +16,13 @@
 
 """A collection of utilities for benchmarking/profiling the kernels in katgpucbf."""
 
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import overload
 
+import cuda.core
+import katsdpsigproc.cuda
 import numpy as np
 from katsdpsigproc.abc import AbstractCommandQueue, AbstractContext, AbstractDevice
 from katsdpsigproc.accel import AliasIOSlot, DeviceAllocator, DeviceArray, IOSlot, IOSlotBase, Operation
@@ -169,3 +173,117 @@ def bind_slots(operation: Operation, slots: Mapping[str, DeviceArray]) -> None:
                 slot.bind(array)
             case AliasIOSlot():
                 slot.allocate(allocator, raw=array.raw, bind=True)
+
+
+@dataclass
+class BenchmarkResult:
+    """Results from :func:`benchmark_operation`."""
+
+    mean: float  #: Mean time per pass (s)
+    sem: float | None = None  #: Standard error in the mean (s)
+
+
+def benchmark_operation(
+    operation: Operation,
+    run: Callable[[], None],
+    passes: int,
+    slots: Sequence[str] | None = None,
+    sem_passes: int | None = None,
+) -> BenchmarkResult:
+    """Benchmark an operation on the GPU.
+
+    The benchmark methodology tries to measure only GPU time and eliminate
+    the impact of CPU time, even if it would dominate the runtime in practice.
+    This makes it useful to measure scalability when multiple processes are
+    sharing the same GPU.
+
+    To achieve this, the work is captured in a CUDA graph, which is then
+    instantiated and submitted. The CPU time to prepare the graph is not
+    measured. This means that the `run` function must be compatible with
+    graph capture. In particular:
+
+    - It must submit work only on the command queue associated with
+      `operation` (unless it uses events to synchronise work in ways
+      allowed by CUDA graph capture).
+    - It must not block on completion of the command queue or any events in
+      the command queue.
+    - It only works with CUDA, not OpenCL.
+
+    To avoid repeated execution of the same function caching the results in
+    an L2 cache, slots are replicated and the copies are bound in round-robin
+    fashion to load the memory subsystem.
+
+    Parameters
+    ----------
+    operation
+        This provides the command queue to capture and the slots to bind. All
+        slots on the operations must already be bound.
+    run
+        Submit work to the GPU. In the simplest case this could be the same
+        as `operation`, but it could also queue up the GPU work in other ways.
+    slots
+        The slots of the operation to replicate to stress the memory system.
+        This should be restricted to the slots that will actually be used. If
+        not given, all slots will be used.
+    passes
+        Number of passes to execute, excluding a warmup pass.
+    sem_passes
+        If given, the elapsed time will be measured every `sem_passes` passes,
+        and these smaller results will be used to estimate a standard error in
+        the mean. Note that `passes` must be a multiple of `sem_passes` and
+        at least 5 times larger.
+    """
+    if sem_passes is not None:
+        if passes % sem_passes != 0:
+            raise ValueError("passes must be a multiple of sem_passes")
+        if passes < 5 * sem_passes:
+            raise ValueError("passes must be at least 5*sem_passes")
+    command_queue = operation.command_queue
+    if not isinstance(command_queue, katsdpsigproc.cuda.CommandQueue):
+        raise TypeError("Operation must use a CUDA command queue")
+
+    buffers = replicate_slots(operation, slots)
+
+    run()  # Warmup pass
+    command_queue.finish()
+
+    # This is nasty: pycuda doesn't support CUDA graphs, so we have to
+    # access the same stream from multiple APIs.
+    with command_queue.context:
+        cc_stream = cuda.core.Stream.from_handle(command_queue._pycuda_stream.handle)
+        cc_gb = cc_stream.create_graph_builder()
+        cc_gb.begin_building(mode="thread_local")
+        timestamps: list[int] = []
+
+        def capture_timestamp():
+            timestamps.append(time.monotonic_ns())
+
+        if sem_passes is not None:
+            cc_gb.callback(capture_timestamp)
+        for i in range(1, passes + 1):
+            # Cycle through the different buffers to prevent
+            # unwanted caching.
+            bind_slots(operation, buffers[i % len(buffers)])
+            run()
+            if sem_passes is not None and (i + 1) % sem_passes == 0:
+                cc_gb.callback(capture_timestamp)
+
+        cc_gb.end_building()
+        cc_graph = cc_gb.complete()
+
+        # We've finished building the graph. Now run it.
+        start_marker = command_queue.enqueue_marker()
+        cc_graph.launch(cc_stream)
+        end_marker = command_queue.enqueue_marker()
+        command_queue.finish()
+
+    average = end_marker.time_since(start_marker) / passes
+    if sem_passes is not None:
+        times = np.diff(timestamps) * 1e-9  # timestamps are in nanoseconds
+        # Standard error in the mean of elements of times
+        measure_sem = np.std(times, ddof=1) / np.sqrt(len(times))
+        # Standard error in `average`
+        sem = measure_sem / sem_passes
+        return BenchmarkResult(average, sem)
+    else:
+        return BenchmarkResult(average)
