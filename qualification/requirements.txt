@@ -136,7 +136,7 @@ katsdpservices==1.5
     # via
     #   -c requirements-dev.txt
     #   katgpucbf (pyproject.toml)
-katsdpsigproc==1.10.0
+katsdpsigproc==1.11.0a1
     # via
     #   -c requirements-dev.txt
     #   katgpucbf (pyproject.toml)

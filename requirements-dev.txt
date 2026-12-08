@@ -152,7 +152,7 @@ katcp-codec==0.2.2
     #   aiokatcp
 katsdpservices==1.5
     # via -r requirements.txt
-katsdpsigproc==1.10.0
+katsdpsigproc==1.11.0a1
     # via
     #   -r requirements.txt
     #   katgpucbf (pyproject.toml:test)

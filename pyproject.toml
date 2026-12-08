@@ -26,7 +26,7 @@ dependencies = [
     "dask",
     "katcbf-vlbi-resample>=0.5",
     "katsdpservices[aiomonitor]",
-    "katsdpsigproc>=1.9.0",
+    "katsdpsigproc>=1.11.0a1",
     "katsdptelstate",
     "numba",
     "numpy",
