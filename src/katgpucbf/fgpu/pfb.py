@@ -201,7 +201,7 @@ class PFBFIRTemplate:
                 fn.bind(**data)
                 return tune.make_measure(queue, fn)
 
-        tuning = tune.autotune(generate, spectra_axis=[0, 1], init_work_scale=list(range(1, 9)))
+        tuning = tune.autotune(generate, spectra_axis=[1], init_work_scale=list(range(1, 9)))
         return cast(_TuningDict, tuning)
 
     def instantiate(
