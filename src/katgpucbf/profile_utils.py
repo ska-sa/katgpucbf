@@ -17,6 +17,7 @@
 """A collection of utilities for benchmarking/profiling the kernels in katgpucbf."""
 
 import time
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import overload
@@ -245,6 +246,11 @@ def benchmark_operation(
         raise TypeError("Operation must use a CUDA command queue")
 
     buffers = replicate_slots(operation, slots)
+    if len(buffers) > passes:
+        warnings.warn(
+            f"passes should be at least {len(buffers)} to use all allocated buffers",
+            stacklevel=2,
+        )
 
     run()  # Warmup pass
     command_queue.finish()

@@ -222,3 +222,8 @@ class TestBenchmarkOperation:
             benchmark_operation(operation, operation, 100, sem_passes=0)
         with pytest.raises(ValueError, match=r"passes must be at least 5\*sem_passes"):
             benchmark_operation(operation, operation, 100, sem_passes=50)
+
+    def test_too_few_passes_warning(self, operation: DummyOperation) -> None:
+        """Test warning issued if number of passes does not use all buffers."""
+        with pytest.warns(UserWarning, match="passes should be at least 3"):
+            benchmark_operation(operation, operation, 2)
