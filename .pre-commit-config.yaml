@@ -76,10 +76,12 @@ repos:
         name: pip-compile requirements-dev.txt
         args:
           - --output-file=requirements-dev.txt
+          - --extra=benchmark-cuda13
           - --group=test
           - --group=doc
           - --group=ci
           - --python-version=3.12
+          - pyproject.toml
           - requirements.txt
         files: '^(requirements(-dev)?\.txt|pyproject\.toml)$'
       - id: pip-compile
