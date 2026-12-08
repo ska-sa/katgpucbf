@@ -16,28 +16,50 @@
 
 """Tests for :mod:`katgpucbf.profile_utils`."""
 
-from typing import override
+from typing import Any, override
 
 import numpy as np
 import pytest
 import pytest_mock
 from katsdpsigproc.abc import AbstractCommandQueue
-from katsdpsigproc.accel import Dimension, IOSlot, Operation
+from katsdpsigproc.accel import Dimension, IOSlot, Operation, OperationSequence
 
 from katgpucbf.profile_utils import benchmark_operation, replicate_slots
 
 
-class DummyOperation(Operation):
-    """Subclass :class:`katsdpsigproc.accel.Operation` to provide a test fixture."""
+class ChildOperation(Operation):
+    """Operation that exists just to be a child to :class:`DummyOperation`.
+
+    This is needed for testing compound and alias slots.
+    """
 
     def __init__(self, command_queue: AbstractCommandQueue) -> None:
         super().__init__(command_queue)
         self.slots["in"] = IOSlot((Dimension(1000000, min_padded_size=1000064),), np.uint8)
         self.slots["out"] = IOSlot((500, 1000), np.float32)
-        self.calls = []  # Tracks the slots bound at each call
+        self.slots["extra"] = IOSlot((1000,), np.complex64)
 
     @override
     def _run(self) -> None:
+        pass
+
+
+class DummyOperation(OperationSequence):
+    """Subclass :class:`katsdpsigproc.accel.OperationSequence` to provide a test fixture."""
+
+    def __init__(self, command_queue: AbstractCommandQueue) -> None:
+        operations = [("child", ChildOperation(command_queue))]
+        compounds = {
+            "in": ["child:in"],
+            "out": ["child:out"],
+        }
+        aliases = {"alias": ["child:extra"]}
+        super().__init__(command_queue, operations, compounds, aliases)
+        self.calls: list[dict[str, Any]] = []  # Tracks the slots bound at each call
+
+    @override
+    def _run(self) -> None:
+        super()._run()
         self.calls.append({slot: self.buffer(slot) for slot in ["in", "out"]})
 
 
@@ -50,7 +72,7 @@ def mock_cache_size(mocker: pytest_mock.MockerFixture) -> None:
 class TestReplicateSlots:
     """Test :func:`katgpucbf.profile_utils.replicate_slots`."""
 
-    @pytest.mark.parametrize("slots,expected_slots", [(None, {"in", "out"}), (["in"], {"in"})])
+    @pytest.mark.parametrize("slots,expected_slots", [(None, {"alias", "in", "out"}), (["in"], {"in"})])
     def test_count(
         self, command_queue: AbstractCommandQueue, slots: list[str] | None, expected_slots: set[str]
     ) -> None:
@@ -88,9 +110,9 @@ class TestReplicateSlots:
         op.ensure_all_bound()
         buffers = replicate_slots(op, ["in"], size=4 * 1024 * 1024)
         assert len(buffers) == 5
-        buffers = replicate_slots(op, size=9000000)
+        buffers = replicate_slots(op, size=9024000)
         assert len(buffers) == 3  # Fits exactly
-        buffers = replicate_slots(op, size=9000001)
+        buffers = replicate_slots(op, size=9024001)
         assert len(buffers) == 4  # Target is one byte too big for 3
 
     def test_bad_count(self, command_queue: AbstractCommandQueue) -> None:
@@ -111,11 +133,19 @@ class TestReplicateSlots:
 
     def test_no_slots(self, command_queue: AbstractCommandQueue) -> None:
         """Test failure handling when the slots have no size."""
-        op = DummyOperation(command_queue)
+        op = ChildOperation(command_queue)
         op.slots["in"] = IOSlot((Dimension(0, min_padded_size=1),), np.uint8)
         op.ensure_all_bound()
         with pytest.raises(ValueError, match="slots consume zero bytes"):
             replicate_slots(op, ["in"])
+
+    def test_not_bound(self, command_queue: AbstractCommandQueue) -> None:
+        """Test failure handling when a slot is not bound."""
+        op = DummyOperation(command_queue)
+        with pytest.raises(ValueError, match="Slot 'in' is not bound"):
+            replicate_slots(op, ["in"])
+        with pytest.raises(ValueError, match="Slot 'alias' is not bound"):
+            replicate_slots(op, ["alias"])
 
 
 @pytest.mark.cuda_only

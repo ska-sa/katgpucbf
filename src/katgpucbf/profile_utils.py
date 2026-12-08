@@ -57,7 +57,7 @@ def _get_buffer(context: AbstractContext, name: str, slot: IOSlotBase) -> Device
             if slot.raw is None:
                 raise ValueError(f"Slot {name!r} is not bound")
             return DeviceArray(context, (slot.required_bytes(),), np.uint8, raw=slot.raw)
-        case _:
+        case _:  # pragma: nocover
             raise TypeError(f"Slot {name!r} has unexpected type {type(slot).__name__}")
 
 
@@ -173,6 +173,8 @@ def bind_slots(operation: Operation, slots: Mapping[str, DeviceArray]) -> None:
                 slot.bind(array)
             case AliasIOSlot():
                 slot.allocate(allocator, raw=array.raw, bind=True)
+            case _:  # pragma: nocover
+                raise TypeError(f"Slot {name!r} has unexpected type {type(slot).__name__}")
 
 
 @dataclass
@@ -255,8 +257,10 @@ def benchmark_operation(
         cc_gb.begin_building(mode="thread_local")
         timestamps: list[int] = []
 
-        def capture_timestamp():
-            timestamps.append(time.monotonic_ns())
+        def capture_timestamp() -> None:
+            # This code is covered by testing, but it is called from another
+            # thread and coverage doesn't seem to handle that.
+            timestamps.append(time.monotonic_ns())  # pragma: nocover
 
         if sem_passes is not None:
             cc_gb.callback(capture_timestamp)
