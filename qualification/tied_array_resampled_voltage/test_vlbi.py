@@ -39,7 +39,7 @@ from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltag
 FRAMESETS_TO_CAPTURE = 10
 CAPTURE_SECONDS = 2
 TEST_PARAM_ONE = [1]
-FRAMESETS_PER_WINDOW = 500
+FRAMESETS_PER_WINDOW = 600
 # Peaks within this many samples are one impulse, this affects the delay measurement accuracy.
 IMPULSE_HALF_WIDTH = 50
 
