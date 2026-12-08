@@ -234,7 +234,7 @@ def benchmark_operation(
         at least 5 times larger.
     """
     if sem_passes is not None:
-        if passes % sem_passes != 0:
+        if sem_passes <= 0 or passes % sem_passes != 0:
             raise ValueError("passes must be a multiple of sem_passes")
         if passes < 5 * sem_passes:
             raise ValueError("passes must be at least 5*sem_passes")

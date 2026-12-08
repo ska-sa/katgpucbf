@@ -16,15 +16,15 @@
 
 """Tests for :mod:`katgpucbf.profile_utils`."""
 
-import unittest.mock
 from typing import override
 
 import numpy as np
 import pytest
+import pytest_mock
 from katsdpsigproc.abc import AbstractCommandQueue
 from katsdpsigproc.accel import Dimension, IOSlot, Operation
 
-from katgpucbf.profile_utils import replicate_slots
+from katgpucbf.profile_utils import benchmark_operation, replicate_slots
 
 
 class DummyOperation(Operation):
@@ -34,14 +34,21 @@ class DummyOperation(Operation):
         super().__init__(command_queue)
         self.slots["in"] = IOSlot((Dimension(1000000, min_padded_size=1000064),), np.uint8)
         self.slots["out"] = IOSlot((500, 1000), np.float32)
+        self.calls = []  # Tracks the slots bound at each call
 
     @override
     def _run(self) -> None:
-        pass  # pragma: noqa
+        self.calls.append({slot: self.buffer(slot) for slot in ["in", "out"]})
+
+
+@pytest.fixture(autouse=True)
+def mock_cache_size(mocker: pytest_mock.MockerFixture) -> None:
+    """Fix the observed cache size to make the test behave uniformly."""
+    mocker.patch("katgpucbf.profile_utils._get_cache_size", return_value=4 * 1024 * 1024)
 
 
 class TestReplicateSlots:
-    """Test :meth:`katgpucbf.profile_utils.replicate_slots`."""
+    """Test :func:`katgpucbf.profile_utils.replicate_slots`."""
 
     @pytest.mark.parametrize("slots,expected_slots", [(None, {"in", "out"}), (["in"], {"in"})])
     def test_count(
@@ -66,7 +73,6 @@ class TestReplicateSlots:
         if "out" in expected_slots:
             assert buffers[0]["out"] is op.buffer("out")
 
-    @unittest.mock.patch("katgpucbf.profile_utils._get_cache_size", return_value=4 * 1024 * 1024)
     def test_cache_factor(self, command_queue: AbstractCommandQueue) -> None:
         """Test with a `cache_factor` argument (explicit and implicit)."""
         op = DummyOperation(command_queue)
@@ -110,3 +116,79 @@ class TestReplicateSlots:
         op.ensure_all_bound()
         with pytest.raises(ValueError, match="slots consume zero bytes"):
             replicate_slots(op, ["in"])
+
+
+@pytest.mark.cuda_only
+class TestBenchmarkOperation:
+    """Test :func:`katgpucbf.profile_utils.benchmark_operation`.
+
+    This is mostly a smoke test to ensure that the operation is run
+    the correct number of times, that the error checks function as
+    expected and that nothing crashes.
+    """
+
+    @pytest.fixture
+    def operation(self, command_queue: AbstractCommandQueue) -> DummyOperation:
+        """A dummy operation with all slots bound."""
+        operation = DummyOperation(command_queue)
+        operation.ensure_all_bound()
+        return operation
+
+    @pytest.mark.parametrize("sem_passes", [10, None])
+    def test_basic(self, operation: DummyOperation, sem_passes: int | None) -> None:
+        """Test the simple case."""
+        result = benchmark_operation(operation, operation, 100, sem_passes=sem_passes)
+        assert result.mean >= 0
+        assert len(operation.calls) == 101  # 1 for the warmup pass
+        # Check that it cycles buffers
+        expected_reps = 3
+        for slot in ["in", "out"]:
+            buffers = [call[slot] for call in operation.calls]
+            assert len(set(buffers[:expected_reps])) == expected_reps
+            for i in range(len(buffers)):
+                assert buffers[i] is buffers[i % expected_reps]
+        if sem_passes is None:
+            assert result.sem is None
+        else:
+            assert result.sem is not None
+            assert result.sem >= 0
+
+    def test_explicit_slots(self, operation: DummyOperation) -> None:
+        """Test passing a subset of slots to replicate."""
+        expected_out = operation.buffer("out")
+        result = benchmark_operation(operation, operation, 100, slots=["in"])
+        assert result.mean >= 0
+        assert result.sem is None
+        assert len(operation.calls) == 101  # 1 for the warmup pass
+        # Check that the in buffer is cycled
+        expected_reps = 9
+        in_buffers = [call["in"] for call in operation.calls]
+        assert len(set(in_buffers[:expected_reps])) == expected_reps
+        for i in range(len(in_buffers)):
+            assert in_buffers[i] is in_buffers[i % expected_reps]
+        # Check that the out buffer stays fixed
+        for call in operation.calls:
+            assert call["out"] is expected_out
+
+    def test_custom_run(self, operation: DummyOperation) -> None:
+        """Test with a run function that is not just the operation."""
+        calls = 0
+
+        def run() -> None:
+            nonlocal calls
+            calls += 1
+
+        result = benchmark_operation(operation, run, 100)
+        assert result.mean >= 0
+        assert result.sem is None
+        assert operation.calls == []  # should not call the operation directly
+        assert calls == 101  # 1 for warmup pass
+
+    def test_bad_sem_passes(self, operation: DummyOperation) -> None:
+        """Test invalid values for sem_passes."""
+        with pytest.raises(ValueError, match="passes must be a multiple of sem_passes"):
+            benchmark_operation(operation, operation, 100, sem_passes=11)
+        with pytest.raises(ValueError, match="passes must be a multiple of sem_passes"):
+            benchmark_operation(operation, operation, 100, sem_passes=0)
+        with pytest.raises(ValueError, match=r"passes must be at least 5\*sem_passes"):
+            benchmark_operation(operation, operation, 100, sem_passes=50)
