@@ -225,9 +225,9 @@ def benchmark_operation(
         Submit work to the GPU. In the simplest case this could be the same
         as `operation`, but it could also queue up the GPU work in other ways.
     slots
-        The slots of the operation to replicate to stress the memory system.
-        This should be restricted to the slots that will actually be used. If
-        not given, all slots will be used.
+        The katsdpsigproc IO slots of the operation to replicate to stress the
+        memory system. This should be restricted to the slots that will
+        actually be used. If not given, all slots will be used.
     passes
         Number of passes to execute, excluding a warmup pass.
     sem_passes

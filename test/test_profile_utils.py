@@ -90,10 +90,8 @@ class TestReplicateSlots:
             if "out" in expected_slots:
                 assert buffer_set["out"].shape == (500, 1000)
                 assert buffer_set["out"].dtype == np.dtype(np.float32)
-        if "in" in expected_slots:
-            assert buffers[0]["in"] is op.buffer("in")
-        if "out" in expected_slots:
-            assert buffers[0]["out"] is op.buffer("out")
+        for slot in expected_slots & {"in", "out"}:
+            assert buffers[0][slot] is op.buffer(slot)
 
     def test_cache_factor(self, command_queue: AbstractCommandQueue) -> None:
         """Test with a `cache_factor` argument (explicit and implicit)."""
