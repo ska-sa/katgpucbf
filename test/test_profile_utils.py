@@ -16,13 +16,14 @@
 
 """Tests for :mod:`katgpucbf.profile_utils`."""
 
+from dataclasses import dataclass
 from typing import Any, override
 
 import numpy as np
 import pytest
 import pytest_mock
 from katsdpsigproc.abc import AbstractCommandQueue
-from katsdpsigproc.accel import Dimension, IOSlot, Operation, OperationSequence
+from katsdpsigproc.accel import DeviceArray, Dimension, IOSlot, Operation, OperationSequence
 
 from katgpucbf.profile_utils import benchmark_operation, replicate_slots
 
@@ -63,6 +64,28 @@ class DummyOperation(OperationSequence):
         self.calls.append({slot: self.buffer(slot) for slot in ["in", "out"]})
 
 
+@dataclass
+class ExpectedBuffer:
+    """Shapes and types to compare a buffer against."""
+
+    shape: tuple[int, ...]
+    dtype: np.dtype
+    padded_shape: tuple[int, ...]
+
+    def assert_matches(self, buffer: DeviceArray) -> None:
+        """Assert that `buffer` is consistent with this expectation."""
+        assert buffer.shape == self.shape
+        assert buffer.dtype == self.dtype
+        assert buffer.padded_shape == self.padded_shape
+
+
+EXPECTED_BUFFERS = {
+    "in": ExpectedBuffer((1000000,), np.dtype(np.uint8), (1000064,)),
+    "out": ExpectedBuffer((500, 1000), np.dtype(np.float32), (500, 1024)),
+    "alias": ExpectedBuffer((8000,), np.dtype(np.uint8), (8000,)),
+}
+
+
 @pytest.fixture(autouse=True)
 def mock_cache_size(mocker: pytest_mock.MockerFixture) -> None:
     """Fix the observed cache size to make the test behave uniformly."""
@@ -83,13 +106,8 @@ class TestReplicateSlots:
         assert len(buffers) == 3
         for buffer_set in buffers:
             assert set(buffer_set) == expected_slots
-            if "in" in expected_slots:
-                assert buffer_set["in"].shape == (1000000,)
-                assert buffer_set["in"].dtype == np.dtype(np.uint8)
-                assert buffer_set["in"].padded_shape == (1000064,)
-            if "out" in expected_slots:
-                assert buffer_set["out"].shape == (500, 1000)
-                assert buffer_set["out"].dtype == np.dtype(np.float32)
+            for slot in expected_slots:
+                EXPECTED_BUFFERS[slot].assert_matches(buffer_set[slot])
         for slot in expected_slots & {"in", "out"}:
             assert buffers[0][slot] is op.buffer(slot)
 
