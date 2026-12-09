@@ -288,12 +288,11 @@ def benchmark_operation(
         command_queue.finish()
 
     average = end_marker.time_since(start_marker) / passes
+    sem = None
     if sem_passes is not None:
         times = np.diff(timestamps) * 1e-9  # timestamps are in nanoseconds
         # Standard error in the mean of elements of times
         measure_sem = np.std(times, ddof=1) / np.sqrt(len(times))
         # Standard error in `average`
         sem = measure_sem / sem_passes
-        return BenchmarkResult(average, sem)
-    else:
-        return BenchmarkResult(average)
+    return BenchmarkResult(average, sem)
