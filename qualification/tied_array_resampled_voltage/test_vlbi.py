@@ -39,9 +39,7 @@ from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltag
 FRAMESETS_TO_CAPTURE = 10
 CAPTURE_SECONDS = 2
 TEST_PARAM_ONE = [1]
-FRAMESETS_PER_WINDOW = 600
-# Peaks within this many samples are one impulse, this affects the delay measurement accuracy.
-IMPULSE_HALF_WIDTH = 50
+FRAMESETS_PER_WINDOW = 15  # just enough to always get a single impulse in the window
 
 
 async def max_retry_test(
@@ -327,45 +325,9 @@ def peak_decimate(samples: np.ndarray, max_points: int = 4096) -> tuple[np.ndarr
     return peaks_i, peaks_v
 
 
-def impulse_groups(
-    samples: np.ndarray, threshold: float = 1.0, half_width: int = IMPULSE_HALF_WIDTH
-) -> list[np.ndarray]:
-    """Sample indices of each impulse.
-
-    A peak is a local maximum of the absolute value above ``threshold``. Peaks
-    within ``half_width`` samples of each other belong to one impulse. The
-    impulse is the samples above ``threshold`` from ``half_width`` before the
-    first of those peaks to ``half_width`` after the last.
-    """
-    values = np.asarray(samples, dtype=np.float64).reshape(-1)
-    values = np.maximum(values, 0)
-    magnitude = np.abs(values)
-    n = magnitude.size
-    if n == 0:
-        raise ValueError("no samples to process")
-    is_peak = np.zeros(n, dtype=bool)
-    if n == 1:
-        is_peak[0] = magnitude[0] > threshold
-    else:
-        is_peak[0] = magnitude[0] > threshold and magnitude[0] >= magnitude[1]
-        is_peak[-1] = magnitude[-1] > threshold and magnitude[-1] > magnitude[-2]
-        if n > 2:
-            is_peak[1:-1] = (
-                (magnitude[1:-1] >= magnitude[:-2]) & (magnitude[1:-1] > magnitude[2:]) & (magnitude[1:-1] > threshold)
-            )
-    peaks = np.flatnonzero(is_peak)
-    if peaks.size == 0:
-        return []
-    splits = np.flatnonzero(np.diff(peaks) > half_width) + 1
-    groups = []
-    for cluster in np.split(peaks, splits):
-        left = max(0, int(cluster[0]) - half_width)
-        right = min(n, int(cluster[-1]) + half_width + 1)
-        neighbourhood = np.arange(left, right)
-        group = neighbourhood[magnitude[neighbourhood] > threshold]
-        if group.size:
-            groups.append(group)
-    return groups
+def impulse_peak(samples: np.ndarray) -> int:
+    """Sample index of the single impulse in ``samples``: its largest absolute sample."""
+    return int(np.argmax(np.abs(samples)))
 
 
 async def measure_delay_compensation(
@@ -399,11 +361,9 @@ async def measure_delay_compensation(
     n_dsim_periods = math.ceil(n_samples / samples_per_dsim_period)
     n_samples = round(n_dsim_periods * samples_per_dsim_period)
     pdf_report.detail(f"sampling for {n_samples / receiver_sample_rate * 1e3:.3f} ms")
-    # A delay inside one impulse is not resolved: peaks within IMPULSE_HALF_WIDTH are merged.
-    delay_accuracy = IMPULSE_HALF_WIDTH / receiver_sample_rate
     pdf_report.detail(
-        f"Impulse half-width of {IMPULSE_HALF_WIDTH} samples limits the delay accuracy to "
-        f"{delay_accuracy * 1e6:.3f} µs."
+        f"The impulse is located at its largest absolute sample, so delays resolve to one sample "
+        f"({1e9 / receiver_sample_rate:.3f} ns)."
     )
     fft_resolution = receiver_sample_rate / n_samples
     # A phase step wraps at ±π, so one group-delay step can measure up to half a cycle.
@@ -415,7 +375,7 @@ async def measure_delay_compensation(
 
     pdf_report.step("Setup dsim signals and gains.")
     # set a positive delay so the first comb period is inside the window without measuring the ringing instead.
-    dsim_signals = f"signal=delay(comb(0.8, {dsim_resolution}), {int(-dsim_delay)}); signal;signal;"
+    dsim_signals = f"signal=delay(comb(0.8, {dsim_resolution}), {int(-dsim_delay)})+wgn(0.0001); signal;signal;"
     async with asyncio.TaskGroup() as tg:
         pdf_report.detail(f"Creating comb signal at {dsim_resolution} Hz.")
         for dsim_name in dsim_names:
@@ -475,92 +435,30 @@ async def measure_delay_compensation(
                 window_samples[(channel, str(pol))] = samples
         return True, window_samples
 
-    def impulses_from_waveform(
-        samples: np.ndarray,
-    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
-        """Return each impulse and its peak index in the aggregated waveform."""
-        impulse_samples: list[tuple[np.ndarray, np.ndarray]] = []
-        peak_indices: list[int] = []
-        for group in impulse_groups(samples):
-            peak = int(group[int(np.argmax(np.abs(samples[group])))])
-            peak_indices.append(peak)
-            impulse_samples.append((group - peak, samples[group]))
-        return impulse_samples, np.asarray(peak_indices, dtype=int)
-
-    def offsets_from_peaks(peak_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return each impulse time and its offset within one comb period."""
-        peak_times = np.sort(np.asarray(peak_indices, dtype=np.float64)) / receiver_sample_rate
-        if peak_times.size > 1:
-            # Peaks closer than 5e-3 s are trailing sinusoids from the filters.
-            trailing = np.flatnonzero(np.abs(np.diff(peak_times)) < 5e-3)
-            peak_times = np.delete(peak_times, trailing + 1)
-        expected = 1.0 / dsim_resolution
-        folded = np.mod(peak_times, expected)
-        intervals = folded - expected
-        # An impulse within 5 ms of a comb-period multiple, including just before it,
-        # keeps that signed offset. The first impulse in the opening 5 ms is left as
-        # its time from zero instead.
-        signed = peak_times - expected * np.round(peak_times / expected)
-        close = np.abs(signed) < min(5e-3, expected / 2)
-        intervals[close] = signed[close]
-        if peak_times.size and peak_times[0] < 5e-3:
-            intervals[0] = peak_times[0]
-        return peak_times, intervals
+    def offset_from_peak(peak_index: int) -> float:
+        """Return the impulse offset from sample zero, the dsim period start."""
+        return peak_index / receiver_sample_rate
 
     def window_impulse_offsets(
         window_samples: dict[tuple[str, str], np.ndarray],
-    ) -> dict[tuple[str, str], tuple[np.ndarray, np.ndarray]]:
-        """Impulse times and offsets for one dsim-aligned window."""
+    ) -> dict[tuple[str, str], float]:
+        """Impulse offset for one dsim-aligned window."""
         found = {}
         for key, samples in window_samples.items():
-            peaks = [int(group[int(np.argmax(np.abs(samples[group])))]) for group in impulse_groups(samples)]
-            found[key] = offsets_from_peaks(np.asarray(peaks, dtype=int))
+            found[key] = offset_from_peak(impulse_peak(samples))
         return found
 
-    def offset_bin_stats(
-        peak_time_sets: list[np.ndarray],
-        offset_sets: list[np.ndarray],
-        query_times: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Calculate the standard deviation and sample count for each impulse-offset bin.
-
-        A bin holds the window impulses closer to one plotted impulse than to either
-        neighbouring plotted impulse.
-        """
-        stds = np.zeros(query_times.shape, dtype=np.float64)
-        counts = np.zeros(query_times.shape, dtype=np.int32)
-        if query_times.size == 0:
-            return stds, counts
-        order = np.argsort(query_times)
-        sorted_times = query_times[order]
-        reach = np.full(sorted_times.shape, np.inf)
-        if sorted_times.size > 1:
-            gaps = np.diff(sorted_times)
-            reach[0] = gaps[0] / 2
-            reach[-1] = gaps[-1] / 2
-            if sorted_times.size > 2:
-                reach[1:-1] = np.minimum(gaps[:-1], gaps[1:]) / 2
-        for position, time in enumerate(sorted_times):
-            values: list[float] = []
-            limit = float(reach[position])
-            for times, offsets in zip(peak_time_sets, offset_sets, strict=True):
-                if times.size == 0:
-                    continue
-                nearest = int(np.argmin(np.abs(times - time)))
-                if abs(float(times[nearest]) - float(time)) <= limit:
-                    values.append(float(offsets[nearest]))
-            index = int(order[position])
-            counts[index] = len(values)
-            if len(values) > 1:
-                stds[index] = float(np.std(values, ddof=1))
-        return stds, counts
+    def offset_bin_stats(offsets: list[float]) -> tuple[float, int]:
+        """Calculate the standard deviation and sample count of the single impulse-offset bin."""
+        count = len(offsets)
+        std = float(np.std(offsets, ddof=1)) if count > 1 else 0.0
+        return std, count
 
     async def measure_delays(
         origin: float,
     ) -> tuple[
         dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
-        dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]],
         dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
@@ -570,15 +468,14 @@ async def measure_delay_compensation(
         Measurements continue until ``CAPTURE_SECONDS`` of samples have been
         analysed. Each returned dict is keyed by ``(channel, polarisation)``.
         The first two arrays are one waveform per channel and polarisation: at each
-        sample, the mean across windows aligned to the dsim boundary. Times are
-        seconds from that boundary. Impulse groups are measured on that waveform.
-        The third dict holds those impulses. The fourth is each impulse's offset
-        from its comb period. The fifth is the time of that impulse. The sixth is
-        the standard deviation of that offset across the captured windows.
+        sample, the mean absolute value across windows aligned to the dsim boundary. Times are
+        seconds from that boundary. The window holds one impulse, located at its
+        largest absolute sample. The third and fourth values are both its offset
+        from sample zero. The fifth is the standard deviation of that offset across
+        windows.
         """
         envelopes: dict[tuple[str, str], np.ndarray] = {}
-        window_peak_times: dict[tuple[str, str], list[np.ndarray]] = {}
-        window_offsets: dict[tuple[str, str], list[np.ndarray]] = {}
+        window_offsets: dict[tuple[str, str], list[float]] = {}
         pdf_report.step(f"Measure from dsim period start until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed.")
         elapsed = 0.0
         windows_lost = 0
@@ -606,13 +503,12 @@ async def measure_delay_compensation(
                 else:
                     for key, samples in window_samples.items():
                         if key in envelopes:
-                            envelopes[key] += samples
+                            envelopes[key] += np.abs(samples)
                         else:
-                            envelopes[key] = samples.copy()
+                            envelopes[key] = np.abs(samples)
                     detected = await run_async(window_impulse_offsets, window_samples)
-                    for key, (times, offsets) in detected.items():
-                        window_peak_times.setdefault(key, []).append(times)
-                        window_offsets.setdefault(key, []).append(offsets)
+                    for key, offset in detected.items():
+                        window_offsets.setdefault(key, []).append(offset)
                     n_windows += 1
                     elapsed += n_samples / receiver_sample_rate
 
@@ -625,7 +521,6 @@ async def measure_delay_compensation(
             pdf_report.detail(f"Lost {windows_lost} windows due to skipped frames.")
         sample_times = {}
         sample_values = {}
-        impulses_by_key: dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]] = {}
         intervals = {}
         interval_times = {}
         for samples in envelopes.values():
@@ -634,49 +529,37 @@ async def measure_delay_compensation(
             indices, values = peak_decimate(samples)
             sample_times[key] = indices / receiver_sample_rate
             sample_values[key] = values
-            impulse_samples, peak_indices = await run_async(impulses_from_waveform, samples)
-            impulses_by_key[key] = impulse_samples
+            peak = await run_async(impulse_peak, samples)
             # Sample 0 is a dsim boundary, an integer number of comb periods from sync.
-            peak_times, intervals[key] = offsets_from_peaks(peak_indices)
-            interval_times[key] = peak_times
+            offset = offset_from_peak(peak)
+            intervals[key] = np.array([offset])
+            interval_times[key] = np.array([offset])
         interval_stds = {}
         for key, times in interval_times.items():
-            stds, counts = offset_bin_stats(window_peak_times.get(key, []), window_offsets.get(key, []), times)
-            interval_stds[key] = stds
+            std, count = offset_bin_stats(window_offsets.get(key, []))
+            interval_stds[key] = np.array([std])
             channel, pol = key
-            for index, (time, count) in enumerate(zip(times, counts, strict=True)):
-                pdf_report.detail(f"{channel} {pol} bin {index} at {time * 1e3:.3f} ms: {int(count)} samples.")
-        return sample_times, sample_values, impulses_by_key, intervals, interval_times, interval_stds
+            pdf_report.detail(f"{channel} {pol} impulse bin at {times[0] * 1e3:.3f} ms: {count} samples.")
+        return sample_times, sample_values, intervals, interval_times, interval_stds
 
     async def plot_captured_windows(
         sample_times: dict[tuple[str, str], np.ndarray],
         sample_values: dict[tuple[str, str], np.ndarray],
-        impulses: dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]],
         peak_intervals: dict[tuple[str, str], np.ndarray],
         interval_times: dict[tuple[str, str], np.ndarray],
         interval_stds: dict[tuple[str, str], np.ndarray],
         description: str,
     ) -> None:
-        """Plot the mean waveform, each impulse offset, and its standard deviation across windows."""
+        """Plot the mean waveform and each impulse offset."""
         pdf_report.step(f"Plot captured windows ({description}).")
         expected_interval = 1.0 / dsim_resolution
         interval_scale, interval_unit = (1e3, "ms") if expected_interval >= 1e-3 else (1e6, "µs")
-        pdf_report.detail(
-            f"Impulse times from sync are folded modulo {expected_interval * interval_scale:.3f} "
-            f"{interval_unit} (1/dsim_resolution)."
-        )
         duration_ms = n_samples / receiver_sample_rate * 1e3
         for channel in channels_keys:
             fig = Figure(tight_layout=True)
             ax = fig.add_subplot()
             for pol in receiver.pol_ordering:
                 key = (channel, str(pol))
-                found = impulses[key]
-                widths = [values.size for _, values in found]
-                pdf_report.detail(
-                    f"{channel} {pol}: {len(found)} impulses, "
-                    f"median {float(np.median(widths)) if widths else 0:.0f} samples each."
-                )
                 spacing = peak_intervals[key]
                 if spacing.size == 0:
                     continue
@@ -692,20 +575,19 @@ async def measure_delay_compensation(
                     label=str(pol),
                 )
                 pdf_report.detail(
-                    f"{channel} {pol}: mean offset {float(np.mean(spacing)) * interval_scale:.3f} "
-                    f"{interval_unit} over {spacing.size} impulses."
+                    f"{channel} {pol}: impulse offset {float(spacing[0]) * interval_scale:.3f} {interval_unit}."
                 )
             pad = 0.02 * duration_ms
             ax.set_xlim(-pad, duration_ms + pad)
             ax.ticklabel_format(axis="x", useOffset=False, style="plain")
-            ax.set_xlabel("Time (microseconds)")
+            ax.set_xlabel("Time (µs)")
             ax.set_ylabel(f"Offset within comb period ({interval_unit})")
             ax.set_title(f"Impulse offset ({channel}, {description})")
             ax.legend()
             await run_async(pdf_report.figure, fig)
 
         span = float(np.max(next(iter(sample_times.values()))))
-        time_scale, time_unit = (1e6, "ms") if span >= 1e-3 else (1e6, "µs")
+        time_scale, time_unit = (1e3, "ms") if span >= 1e-3 else (1e6, "µs")
         for channel in channels_keys:
             fig = Figure(tight_layout=True)
             for pol_i, pol in enumerate(receiver.pol_ordering):
@@ -715,7 +597,7 @@ async def measure_delay_compensation(
                 ax.set_ylabel("Sample")
                 ax.set_title(f"{channel} {pol}")
             ax.set_xlabel(f"Time from dsim period ({time_unit})")
-            fig.suptitle(f"Mean across windows ({channel}, {description})")
+            fig.suptitle(f"Mean absolute value across windows ({channel}, {description})")
             await run_async(pdf_report.figure, fig)
 
     await pcc.request("capture-start", receiver.stream_name)
@@ -726,7 +608,6 @@ async def measure_delay_compensation(
     (
         unadjusted_times,
         unadjusted_values,
-        unadjusted_impulses,
         unadjusted_intervals,
         unadjusted_at,
         unadjusted_stds,
@@ -742,7 +623,6 @@ async def measure_delay_compensation(
     await plot_captured_windows(
         unadjusted_times,
         unadjusted_values,
-        unadjusted_impulses,
         unadjusted_intervals,
         unadjusted_at,
         unadjusted_stds,
@@ -759,7 +639,6 @@ async def measure_delay_compensation(
     (
         adjusted_times,
         adjusted_values,
-        adjusted_impulses,
         adjusted_intervals,
         adjusted_at,
         adjusted_stds,
@@ -770,7 +649,6 @@ async def measure_delay_compensation(
     await plot_captured_windows(
         adjusted_times,
         adjusted_values,
-        adjusted_impulses,
         adjusted_intervals,
         adjusted_at,
         adjusted_stds,
