@@ -42,7 +42,7 @@ repos:
             'asyncssh==2.23.0',
             'dask==2026.11.0',
             'katcbf-vlbi-resample==0.5.2',
-            'katsdpsigproc==1.10.0',
+            'katsdpsigproc==1.11.0a1',
             'katsdptelstate==1.0.0',
             'llvmlite==0.46.0',
             'matplotlib==3.11.2',
@@ -76,10 +76,12 @@ repos:
         name: pip-compile requirements-dev.txt
         args:
           - --output-file=requirements-dev.txt
+          - --extra=benchmark-cuda13
           - --group=test
           - --group=doc
           - --group=ci
           - --python-version=3.12
+          - pyproject.toml
           - requirements.txt
         files: '^(requirements(-dev)?\.txt|pyproject\.toml)$'
       - id: pip-compile

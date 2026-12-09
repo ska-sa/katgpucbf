@@ -22,6 +22,7 @@ import katsdpsigproc.accel
 import numpy as np
 
 from katgpucbf import DEFAULT_JONES_PER_BATCH
+from katgpucbf.profile_utils import benchmark_operation
 from katgpucbf.xbgpu.correlation import CorrelationTemplate
 
 
@@ -61,22 +62,9 @@ def main():
     fn.buffer("in_samples").set(command_queue, h_data)
     fn.zero_visibilities()
 
-    fn()  # Warmup pass
-    command_queue.finish()
-
-    start = command_queue.enqueue_marker()
-    for _ in range(args.passes):
-        fn()
-    stop = command_queue.enqueue_marker()
-    elapsed = stop.time_since(start)
-    voltages = (
-        args.array_size
-        * args.channels_per_substream
-        * spectra_per_heap
-        * args.heaps_per_fengine_per_chunk
-        * args.passes
-    )
-    rate = voltages / elapsed
+    result = benchmark_operation(fn, fn, args.passes)
+    voltages = args.array_size * args.channels_per_substream * spectra_per_heap * args.heaps_per_fengine_per_chunk
+    rate = voltages / result.mean
     print(f"{rate * 1e-6:.3f} M input dual-pol samples/second")
 
 
