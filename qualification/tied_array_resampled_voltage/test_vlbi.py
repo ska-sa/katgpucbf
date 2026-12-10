@@ -39,9 +39,9 @@ from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltag
 FRAMESETS_TO_CAPTURE = 10
 CAPTURE_SECONDS = 10
 TEST_PARAM_ONE = [1]
-FRAMESETS_PER_WINDOW = 15  # just enough to always get a single impulse in the window
 # 99% of normally distributed values lie below the mean plus this many standard deviations.
 IMPULSE_THRESHOLD_SIGMA = 6
+DELAY_TOLERANCE = 5e-6  # seconds
 
 
 async def max_retry_test(
@@ -314,59 +314,44 @@ def impulse_location(samples: np.ndarray) -> float:
     return float(above[0] + above[-1]) / 2
 
 
-async def measure_delay_compensation(
-    test_param: int,
+@pytest.mark.name("VLBI group delay compensation")
+@pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
+async def test_vlbi_delay_compensation(
     pdf_report: Reporter,
     cbf: CBFRemoteControl,
     receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
     receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
     run_async: AsyncRunner,
+    narrowband_decimation: int,
 ) -> None:
     """Measure group delay for one tone spacing, as a fraction of a channel."""
-    pdf_report.step(f"Setup for param {test_param}.")
     receiver = receive_tied_array_resampled_voltage
     # TODO(NGC-2186): Refactor `compute_tone_gain` away from the receiver to a utility function.
     b_receiver = receive_tied_array_channelised_voltage
     pcc = cbf.product_controller_client
     # filter-group-delay is in ADC samples; vlbi-delay is in seconds.
     delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
-    delay_tolerance = 50e-6
     delay = delay_samples / b_receiver.adc_sample_rate
-    dsim_delay = 2 * delay_samples
 
     dsim_names = cbf.dsim_names
     dsim_period = int(cbf.init_sensors[f"{dsim_names[0]}.max-period"].value)
     dsim_resolution = b_receiver.adc_sample_rate / dsim_period  # in Hz
     receiver_sample_rate = receiver.frame_rate * receiver.n_samples_per_frame
-    n_samples = FRAMESETS_PER_WINDOW * receiver.n_samples_per_frame
-    # One dsim period is not an integer number of VLBI samples. Take the next
-    # whole number of periods that covers the window.
-    samples_per_dsim_period = dsim_period * receiver_sample_rate / receiver.scale_factor_timestamp
-    n_dsim_periods = math.ceil(n_samples / samples_per_dsim_period)
-    n_samples = round(n_dsim_periods * samples_per_dsim_period)
-    pdf_report.detail(f"sampling for {n_samples / receiver_sample_rate * 1e3:.3f} ms")
-    pdf_report.detail(
-        f"The impulse is located midway between the first and last samples whose magnitude is more than "
-        f"{IMPULSE_THRESHOLD_SIGMA} standard deviations above the mean."
-    )
-    fft_resolution = receiver_sample_rate / n_samples
-    # A phase step wraps at ±π, so one group-delay step can measure up to half a cycle.
-    measurement_max_delay = 1 / (2 * fft_resolution)
-    assert measurement_max_delay > abs(delay), "maximum measurement delay must be larger than vlbi-delay"
+    # One dsim period is not an integer number of VLBI samples, so round to the nearest sample.
+    n_samples = round(dsim_period * receiver_sample_rate / receiver.scale_factor_timestamp)
     assert n_samples > 2  # todo: find the correct factor to verify that the frequency resolution is good enough.
     assert len(cbf.dsim_names) == 1
     gain = b_receiver.compute_tone_gain(1, 80)
 
     pdf_report.step("Setup dsim signals and gains.")
     # set a positive delay so the first comb period is inside the window without measuring the ringing instead.
-    dsim_signals = f"signal=delay(comb(0.8, {dsim_resolution}), {int(-dsim_delay)})+wgn(0.0001); signal;signal;"
+    dsim_signals = f"signal=delay(comb(0.8, {dsim_resolution}), {int(-2 * delay_samples)})+wgn(0.0001); signal;signal;"
     async with asyncio.TaskGroup() as tg:
         pdf_report.detail(f"Creating comb signal at {dsim_resolution} Hz.")
         for dsim_name in dsim_names:
             tg.create_task(pcc.request("dsim-signals", dsim_name, dsim_signals))
         tg.create_task(cbf.product_controller_client.request("gain-all", "antenna-channelised-voltage", 0))
         tg.create_task(cbf.product_controller_client.request("gain-all", "wideband-antenna-channelised-voltage", 0))
-        pdf_report.detail(f"group-delay: {delay * 1e6:.3f} µs.")
         tg.create_task(pcc.request("vlbi-delay", receiver.stream_name, 0))
 
     pdf_report.detail(
@@ -382,7 +367,6 @@ async def measure_delay_compensation(
     pol_channel_indices = [
         [base + channel_i * n_pols for channel_i in range(len(channels_keys))] for base in range(n_pols)
     ]
-    pdf_report.detail(f"Maximum delay measurable: {measurement_max_delay * 1e6:.3f} µs.")
 
     def samples_for_window(
         framesets: list[VDIFFrameset],
@@ -636,43 +620,17 @@ async def measure_delay_compensation(
         adjusted_vals = np.array(list(adjusted_intervals.values()))
         unadjusted_vals = np.array(list(unadjusted_intervals.values()))
 
-        np.testing.assert_allclose(abs(adjusted_vals - unadjusted_vals), abs(delay), atol=delay_tolerance)
-
-
-@pytest.mark.name("VLBI group delay compensation")
-@pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
-async def test_vlbi_delay_compensation(  # noqa: D103
-    pdf_report: Reporter,
-    cbf: CBFRemoteControl,
-    receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
-    receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
-    run_async: AsyncRunner,
-    narrowband_decimation: int,
-) -> None:
-    # The docstring is re-assigned after the function so that it can use an f-string.
-    receiver = receive_tied_array_resampled_voltage
-    for index, test_param in enumerate(TEST_PARAM_ONE):
-        if index:
-            # The previous spacing left capture running. vlbi-delay is rejected until it stops.
-            await cbf.product_controller_client.request("capture-stop", receiver.stream_name)
-            receiver.buffer.clear()
-            receiver.last_frameset_timestamp = None
-        await measure_delay_compensation(
-            test_param,
-            pdf_report,
-            cbf,
-            receiver,
-            receive_tied_array_channelised_voltage,
-            run_async,
-        )
+        np.testing.assert_allclose(abs(adjusted_vals - unadjusted_vals), abs(delay), atol=DELAY_TOLERANCE)
+        np.testing.assert_allclose(adjusted_vals, -2 * delay, atol=DELAY_TOLERANCE)
 
 
 test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
 
     Verification method
     -------------------
-    Verified by means of test. Generate {0} tones in the passband separated evenly within the linear
-    passband. With vlbi-delay at zero, measure each tone over windows of the maximum measurable delay and store
-    those delays until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed. Stop capture, set vlbi-delay to the mean of the
-    stored delays, and repeat the measurement. The adjusted delay should be within 20µs of delay set by vlbi-delay.
+    Verified by means of test. Generate a delayed impulse every dsim period, with vlbi-delay at zero, measure each
+    impulse over windows of one dsim period and average over {CAPTURE_SECONDS * 1e3:.3f} ms. Repeat for delay
+    vlbi-delay set equal to the group-delay. The difference between the two values should be within
+    {DELAY_TOLERANCE * 1e6:.3f} µs. A constant delay is required to prevent the impulse from being on both sides
+    of the dsim period boundary.
     """
