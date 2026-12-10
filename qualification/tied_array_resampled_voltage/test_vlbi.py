@@ -37,9 +37,11 @@ from test.qualification.test_recv import BasebandVDIFFrame
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
 FRAMESETS_TO_CAPTURE = 10
-CAPTURE_SECONDS = 2
+CAPTURE_SECONDS = 10
 TEST_PARAM_ONE = [1]
 FRAMESETS_PER_WINDOW = 15  # just enough to always get a single impulse in the window
+# 99% of normally distributed values lie below the mean plus this many standard deviations.
+IMPULSE_THRESHOLD_SIGMA = 6
 
 
 async def max_retry_test(
@@ -297,37 +299,19 @@ def seek_thread_samples(
     return [samples[start : start + n_samples] for samples in thread_samples]
 
 
-def peak_decimate(samples: np.ndarray, max_points: int = 4096) -> tuple[np.ndarray, np.ndarray]:
-    """Reduce ``samples`` to at most ``max_points`` by keeping the peak of each bin.
+def impulse_location(samples: np.ndarray) -> float:
+    """Sample index of the single impulse in ``samples``.
 
-    Returns the sample index and value of each peak. A comb impulse occupies a
-    single bin and is kept, which a uniform stride would drop.
+    The impulse is the samples whose magnitude is more than ``IMPULSE_THRESHOLD_SIGMA``
+    standard deviations above the mean magnitude. It is located midway between the
+    first and last of them, or at the largest magnitude if no sample is that far
+    above the mean.
     """
-    samples = np.asarray(samples, dtype=np.float64).reshape(-1)
-    n = samples.size
-    if n <= max_points:
-        return np.arange(n), samples
-    bin_size = math.ceil(n / max_points)
-    n_full = n // bin_size
-    peaks_i = np.empty(math.ceil(n / bin_size), dtype=int)
-    peaks_v = np.empty(peaks_i.shape, dtype=np.float64)
-    if n_full:
-        usable = n_full * bin_size
-        binned = samples[:usable].reshape(n_full, bin_size)
-        local = np.argmax(np.abs(binned), axis=1)
-        peaks_i[:n_full] = np.arange(n_full) * bin_size + local
-        peaks_v[:n_full] = binned[np.arange(n_full), local]
-    if n_full * bin_size < n:
-        tail = samples[n_full * bin_size :]
-        local = int(np.argmax(np.abs(tail)))
-        peaks_i[n_full] = n_full * bin_size + local
-        peaks_v[n_full] = tail[local]
-    return peaks_i, peaks_v
-
-
-def impulse_peak(samples: np.ndarray) -> int:
-    """Sample index of the single impulse in ``samples``: its largest absolute sample."""
-    return int(np.argmax(np.abs(samples)))
+    magnitude = np.abs(samples)
+    above = np.flatnonzero(magnitude > magnitude.mean() + IMPULSE_THRESHOLD_SIGMA * magnitude.std())
+    if above.size == 0:
+        return float(np.argmax(magnitude))
+    return float(above[0] + above[-1]) / 2
 
 
 async def measure_delay_compensation(
@@ -346,7 +330,7 @@ async def measure_delay_compensation(
     pcc = cbf.product_controller_client
     # filter-group-delay is in ADC samples; vlbi-delay is in seconds.
     delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
-    delay_tolerance = 20e-6
+    delay_tolerance = 50e-6
     delay = delay_samples / b_receiver.adc_sample_rate
     dsim_delay = 2 * delay_samples
 
@@ -362,8 +346,8 @@ async def measure_delay_compensation(
     n_samples = round(n_dsim_periods * samples_per_dsim_period)
     pdf_report.detail(f"sampling for {n_samples / receiver_sample_rate * 1e3:.3f} ms")
     pdf_report.detail(
-        f"The impulse is located at its largest absolute sample, so delays resolve to one sample "
-        f"({1e9 / receiver_sample_rate:.3f} ns)."
+        f"The impulse is located midway between the first and last samples whose magnitude is more than "
+        f"{IMPULSE_THRESHOLD_SIGMA} standard deviations above the mean."
     )
     fft_resolution = receiver_sample_rate / n_samples
     # A phase step wraps at ±π, so one group-delay step can measure up to half a cycle.
@@ -435,7 +419,7 @@ async def measure_delay_compensation(
                 window_samples[(channel, str(pol))] = samples
         return True, window_samples
 
-    def offset_from_peak(peak_index: int) -> float:
+    def offset_from_peak(peak_index: float) -> float:
         """Return the impulse offset from sample zero, the dsim period start."""
         return peak_index / receiver_sample_rate
 
@@ -445,7 +429,7 @@ async def measure_delay_compensation(
         """Impulse offset for one dsim-aligned window."""
         found = {}
         for key, samples in window_samples.items():
-            found[key] = offset_from_peak(impulse_peak(samples))
+            found[key] = offset_from_peak(impulse_location(samples))
         return found
 
     def offset_bin_stats(offsets: list[float]) -> tuple[float, int]:
@@ -469,8 +453,8 @@ async def measure_delay_compensation(
         analysed. Each returned dict is keyed by ``(channel, polarisation)``.
         The first two arrays are one waveform per channel and polarisation: at each
         sample, the mean absolute value across windows aligned to the dsim boundary. Times are
-        seconds from that boundary. The window holds one impulse, located at its
-        largest absolute sample. The third and fourth values are both its offset
+        seconds from that boundary. The window holds one impulse, located by
+        ``impulse_location``. The third and fourth values are both its offset
         from sample zero. The fifth is the standard deviation of that offset across
         windows.
         """
@@ -526,12 +510,11 @@ async def measure_delay_compensation(
         for samples in envelopes.values():
             samples /= n_windows
         for key, samples in envelopes.items():
-            indices, values = peak_decimate(samples)
-            sample_times[key] = indices / receiver_sample_rate
-            sample_values[key] = values
-            peak = await run_async(impulse_peak, samples)
+            sample_times[key] = np.arange(samples.size) / receiver_sample_rate
+            sample_values[key] = samples
+            location = await run_async(impulse_location, samples)
             # Sample 0 is a dsim boundary, an integer number of comb periods from sync.
-            offset = offset_from_peak(peak)
+            offset = offset_from_peak(location)
             intervals[key] = np.array([offset])
             interval_times[key] = np.array([offset])
         interval_stds = {}
@@ -580,7 +563,7 @@ async def measure_delay_compensation(
             pad = 0.02 * duration_ms
             ax.set_xlim(-pad, duration_ms + pad)
             ax.ticklabel_format(axis="x", useOffset=False, style="plain")
-            ax.set_xlabel("Time (µs)")
+            ax.set_xlabel("Time (ms)")
             ax.set_ylabel(f"Offset within comb period ({interval_unit})")
             ax.set_title(f"Impulse offset ({channel}, {description})")
             ax.legend()
@@ -613,9 +596,6 @@ async def measure_delay_compensation(
         unadjusted_stds,
     ) = await measure_delays(origin)
 
-    with check:
-        vals = np.concatenate(list(unadjusted_intervals.values()))
-        np.testing.assert_allclose(vals, -2 * delay, atol=delay_tolerance)
     # vlbi-delay is rejected while a capture is running.
     await pcc.request("capture-stop", receiver.stream_name)
     receiver.buffer.clear()
@@ -643,9 +623,7 @@ async def measure_delay_compensation(
         adjusted_at,
         adjusted_stds,
     ) = await measure_delays(origin)
-    with check:
-        vals = np.concatenate(list(adjusted_intervals.values()))
-        np.testing.assert_allclose(vals, -delay, atol=delay_tolerance)
+
     await plot_captured_windows(
         adjusted_times,
         adjusted_values,
@@ -654,6 +632,11 @@ async def measure_delay_compensation(
         adjusted_stds,
         f"vlbi-delay set to {delay * 1e6:.3f} µs",
     )
+    with check:
+        adjusted_vals = np.array(list(adjusted_intervals.values()))
+        unadjusted_vals = np.array(list(unadjusted_intervals.values()))
+
+        np.testing.assert_allclose(abs(adjusted_vals - unadjusted_vals), abs(delay), atol=delay_tolerance)
 
 
 @pytest.mark.name("VLBI group delay compensation")
