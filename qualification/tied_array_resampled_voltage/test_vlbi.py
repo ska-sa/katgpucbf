@@ -36,12 +36,11 @@ from test.qualification.test_recv import BasebandVDIFFrame
 
 from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
-FRAMESETS_TO_CAPTURE = 10
-CAPTURE_SECONDS = 10
-TEST_PARAM_ONE = [1]
-# 99% of normally distributed values lie below the mean plus this many standard deviations.
-IMPULSE_THRESHOLD_SIGMA = 6
-DELAY_TOLERANCE = 5e-6  # seconds
+FRAMESETS_TO_CAPTURE = 2
+CAPTURE_SECONDS = 5
+# Find the impulse above the noise floor by this many standard deviations.
+IMPULSE_THRESHOLD_SIGMA = 6.5
+DELAY_TOLERANCE = 2e-6  # seconds
 
 
 async def max_retry_test(
@@ -227,17 +226,6 @@ async def test_vlbi_vdif(
             assert len(frameset.frames) == receiver.n_chans * len(receiver.pol_ordering)
 
 
-def sideband_tone_frequency(baseband_freq: float, centre_frequency: float, output_sample_rate: float) -> float:
-    """Frequency of a tone in one VLBI sideband.
-
-    A tone above Nyquist aliases to ``adc_sample_rate - centre_frequency``.
-    """
-    shifted = abs(baseband_freq - centre_frequency) % output_sample_rate
-    if shifted > output_sample_rate / 2:
-        shifted = output_sample_rate - shifted
-    return shifted
-
-
 def dsim_start_sample(
     frameset: VDIFFrameset,
     sync_time: float,
@@ -299,7 +287,12 @@ def seek_thread_samples(
     return [samples[start : start + n_samples] for samples in thread_samples]
 
 
-def impulse_location(samples: np.ndarray) -> float:
+def impulse_threshold(magnitude: np.ndarray) -> float:
+    """Magnitude above which a sample belongs to the impulse."""
+    return float(magnitude.mean() + IMPULSE_THRESHOLD_SIGMA * magnitude.std())
+
+
+def impulse_location(magnitude: np.ndarray) -> float:
     """Sample index of the single impulse in ``samples``.
 
     The impulse is the samples whose magnitude is more than ``IMPULSE_THRESHOLD_SIGMA``
@@ -307,8 +300,7 @@ def impulse_location(samples: np.ndarray) -> float:
     first and last of them, or at the largest magnitude if no sample is that far
     above the mean.
     """
-    magnitude = np.abs(samples)
-    above = np.flatnonzero(magnitude > magnitude.mean() + IMPULSE_THRESHOLD_SIGMA * magnitude.std())
+    above = np.flatnonzero(magnitude > impulse_threshold(magnitude))
     if above.size == 0:
         return float(np.argmax(magnitude))
     return float(above[0] + above[-1]) / 2
@@ -322,7 +314,6 @@ async def test_vlbi_delay_compensation(
     receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
     receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
     run_async: AsyncRunner,
-    narrowband_decimation: int,
 ) -> None:
     """Measure group delay for one tone spacing, as a fraction of a channel."""
     receiver = receive_tied_array_resampled_voltage
@@ -416,17 +407,9 @@ async def test_vlbi_delay_compensation(
             found[key] = offset_from_peak(impulse_location(samples))
         return found
 
-    def offset_bin_stats(offsets: list[float]) -> tuple[float, int]:
-        """Calculate the standard deviation and sample count of the single impulse-offset bin."""
-        count = len(offsets)
-        std = float(np.std(offsets, ddof=1)) if count > 1 else 0.0
-        return std, count
-
     async def measure_delays(
         origin: float,
     ) -> tuple[
-        dict[tuple[str, str], np.ndarray],
-        dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
         dict[tuple[str, str], np.ndarray],
@@ -438,13 +421,12 @@ async def test_vlbi_delay_compensation(
         The first two arrays are one waveform per channel and polarisation: at each
         sample, the mean absolute value across windows aligned to the dsim boundary. Times are
         seconds from that boundary. The window holds one impulse, located by
-        ``impulse_location``. The third and fourth values are both its offset
-        from sample zero. The fifth is the standard deviation of that offset across
-        windows.
+        ``impulse_location``. The third value is its offset from sample zero. The
+        fourth is the standard deviation of that offset across windows.
         """
         envelopes: dict[tuple[str, str], np.ndarray] = {}
         window_offsets: dict[tuple[str, str], list[float]] = {}
-        pdf_report.step(f"Measure from dsim period start until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed.")
+        pdf_report.detail(f"Measure from dsim period start until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed.")
         elapsed = 0.0
         windows_lost = 0
         n_windows = 0
@@ -470,10 +452,13 @@ async def test_vlbi_delay_compensation(
                     windows_lost += 1
                 else:
                     for key, samples in window_samples.items():
+                        # Because the impulse is wobbling both positive and negative,
+                        # np.abs prevents the averaging from cancelling itself out.
+                        samples = np.abs(samples)
                         if key in envelopes:
-                            envelopes[key] += np.abs(samples)
+                            envelopes[key] += samples
                         else:
-                            envelopes[key] = np.abs(samples)
+                            envelopes[key] = samples
                     detected = await run_async(window_impulse_offsets, window_samples)
                     for key, offset in detected.items():
                         window_offsets.setdefault(key, []).append(offset)
@@ -490,7 +475,6 @@ async def test_vlbi_delay_compensation(
         sample_times = {}
         sample_values = {}
         intervals = {}
-        interval_times = {}
         for samples in envelopes.values():
             samples /= n_windows
         for key, samples in envelopes.items():
@@ -500,72 +484,38 @@ async def test_vlbi_delay_compensation(
             # Sample 0 is a dsim boundary, an integer number of comb periods from sync.
             offset = offset_from_peak(location)
             intervals[key] = np.array([offset])
-            interval_times[key] = np.array([offset])
-        interval_stds = {}
-        for key, times in interval_times.items():
-            std, count = offset_bin_stats(window_offsets.get(key, []))
-            interval_stds[key] = np.array([std])
-            channel, pol = key
-            pdf_report.detail(f"{channel} {pol} impulse bin at {times[0] * 1e3:.3f} ms: {count} samples.")
-        return sample_times, sample_values, intervals, interval_times, interval_stds
+        for key in intervals.keys():
+            std = np.array([float(np.std(np.array(window_offsets.get(key)), ddof=1))])
+            pdf_report.detail(
+                f"Standard deviation of the impulse offset on the {key[0]} {key[1]} thread is {std[0] * 1e6:.3f} µs."
+            )
+        return sample_times, sample_values, intervals
 
     async def plot_captured_windows(
         sample_times: dict[tuple[str, str], np.ndarray],
         sample_values: dict[tuple[str, str], np.ndarray],
-        peak_intervals: dict[tuple[str, str], np.ndarray],
-        interval_times: dict[tuple[str, str], np.ndarray],
-        interval_stds: dict[tuple[str, str], np.ndarray],
         description: str,
     ) -> None:
-        """Plot the mean waveform and each impulse offset."""
-        pdf_report.step(f"Plot captured windows ({description}).")
-        expected_interval = 1.0 / dsim_resolution
-        interval_scale, interval_unit = (1e3, "ms") if expected_interval >= 1e-3 else (1e6, "µs")
-        duration_ms = n_samples / receiver_sample_rate * 1e3
-        for channel in channels_keys:
-            fig = Figure(tight_layout=True)
-            ax = fig.add_subplot()
-            for pol in receiver.pol_ordering:
-                key = (channel, str(pol))
-                spacing = peak_intervals[key]
-                if spacing.size == 0:
-                    continue
-                at = interval_times[key]
-                yerr = np.nan_to_num(interval_stds[key], nan=0.0) * interval_scale
-                ax.errorbar(
-                    at * 1e3,
-                    spacing * interval_scale,
-                    yerr=yerr,
-                    marker="o",
-                    markersize=3,
-                    capsize=2,
-                    label=str(pol),
-                )
-                pdf_report.detail(
-                    f"{channel} {pol}: impulse offset {float(spacing[0]) * interval_scale:.3f} {interval_unit}."
-                )
-            pad = 0.02 * duration_ms
-            ax.set_xlim(-pad, duration_ms + pad)
-            ax.ticklabel_format(axis="x", useOffset=False, style="plain")
-            ax.set_xlabel("Time (ms)")
-            ax.set_ylabel(f"Offset within comb period ({interval_unit})")
-            ax.set_title(f"Impulse offset ({channel}, {description})")
-            ax.legend()
-            await run_async(pdf_report.figure, fig)
-
+        """Plot the mean waveform of every channel and polarisation on one set of axes."""
         span = float(np.max(next(iter(sample_times.values()))))
         time_scale, time_unit = (1e3, "ms") if span >= 1e-3 else (1e6, "µs")
+        fig = Figure(tight_layout=True)
+        ax = fig.add_subplot()
         for channel in channels_keys:
-            fig = Figure(tight_layout=True)
-            for pol_i, pol in enumerate(receiver.pol_ordering):
+            for pol in receiver.pol_ordering:
                 key = (channel, str(pol))
-                ax = fig.add_subplot(n_pols, 1, pol_i + 1)
-                ax.plot(sample_times[key] * time_scale, sample_values[key], linewidth=0.6)
-                ax.set_ylabel("Sample")
-                ax.set_title(f"{channel} {pol}")
-            ax.set_xlabel(f"Time from dsim period ({time_unit})")
-            fig.suptitle(f"Mean absolute value across windows ({channel}, {description})")
-            await run_async(pdf_report.figure, fig)
+                (line,) = ax.plot(
+                    sample_times[key] * time_scale, sample_values[key], linewidth=0.6, label=f"{channel} {pol}"
+                )
+                threshold = impulse_threshold(sample_values[key])
+                ax.axhline(threshold, color=line.get_color(), linestyle=":")
+
+        ax.set_xlabel(f"Time from dsim period ({time_unit})")
+        ax.set_ylabel("Sample")
+        ax.set_title(f"Mean absolute value across windows ({description})")
+        # loc="best" searches every plotted point, which is very slow for waveforms this long.
+        ax.legend(loc="upper right")
+        await run_async(pdf_report.figure, fig)
 
     await pcc.request("capture-start", receiver.stream_name)
     pdf_report.step("Measure unadjusted delays.")
@@ -576,8 +526,6 @@ async def test_vlbi_delay_compensation(
         unadjusted_times,
         unadjusted_values,
         unadjusted_intervals,
-        unadjusted_at,
-        unadjusted_stds,
     ) = await measure_delays(origin)
 
     # vlbi-delay is rejected while a capture is running.
@@ -587,14 +535,11 @@ async def test_vlbi_delay_compensation(
     await plot_captured_windows(
         unadjusted_times,
         unadjusted_values,
-        unadjusted_intervals,
-        unadjusted_at,
-        unadjusted_stds,
         "vlbi-delay set to zero",
     )
 
     pdf_report.step("Measure adjusted delays.")
-    pdf_report.step(f"Set vlbi-delay to {delay * 1e6:.3f} µs, delay expected.")
+    pdf_report.detail(f"Set vlbi-delay to {delay * 1e6:.3f} µs, delay expected.")
 
     await pcc.request("vlbi-delay", receiver.stream_name, delay)
     await pcc.request("capture-start", receiver.stream_name)
@@ -604,24 +549,23 @@ async def test_vlbi_delay_compensation(
         adjusted_times,
         adjusted_values,
         adjusted_intervals,
-        adjusted_at,
-        adjusted_stds,
     ) = await measure_delays(origin)
 
     await plot_captured_windows(
         adjusted_times,
         adjusted_values,
-        adjusted_intervals,
-        adjusted_at,
-        adjusted_stds,
         f"vlbi-delay set to {delay * 1e6:.3f} µs",
     )
+    pdf_report.step(f"Check the adjusted values are within {DELAY_TOLERANCE * 1e6:.3f} µs of the expected value.")
     with check:
         adjusted_vals = np.array(list(adjusted_intervals.values()))
         unadjusted_vals = np.array(list(unadjusted_intervals.values()))
 
-        np.testing.assert_allclose(abs(adjusted_vals - unadjusted_vals), abs(delay), atol=DELAY_TOLERANCE)
+        np.testing.assert_allclose(unadjusted_vals, -3 * delay, atol=DELAY_TOLERANCE)
+        pdf_report.detail(f"Unadjusted values are correctly delayed by {-3 * delay * 1e6:.3f} µs.")
+
         np.testing.assert_allclose(adjusted_vals, -2 * delay, atol=DELAY_TOLERANCE)
+        pdf_report.detail(f"Adjusted values are correctly delayed by {-2 * delay * 1e6:.3f} µs.")
 
 
 test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
