@@ -41,7 +41,7 @@ from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltag
 
 CAPTURE_SECONDS = 5
 # Find the impulse above the noise floor by this many standard deviations.
-IMPULSE_THRESHOLD_SIGMA = 6.5
+IMPULSE_THRESHOLD_SIGMA = 6
 DELAY_TOLERANCE = 2e-6  # seconds
 FRAMESETS_TO_CAPTURE = 10
 VGPU_SAMPLES_PER_FRAME = 32000
