@@ -1006,6 +1006,7 @@ class TiedArrayResampledVoltageReceiver:
                                 for frame in prefix
                             ) and sorted(frame.thread_id for frame in prefix) == list(range(self.n_threads)):
                                 # Make sure we don't re-accept these packets
+                                del self.buffer[: self.n_threads]
                                 self.min_seq_id = max(self.min_seq_id, prefix[0].seq_id + self.n_threads)
                                 prefix.sort(key=lambda frame: frame.thread_id)
                                 frame0_linear = frame0.timestamp.linear
@@ -1029,12 +1030,15 @@ class TiedArrayResampledVoltageReceiver:
                                     self.last_frameset_timestamp = frame0_linear
 
                                     yield VDIFFrameset(prefix)
+                                    # Note: at this point the buffer must be in the correct state, because
+                                    # this generator might be closed after yielding and a new call to
+                                    # complete_framesets started; any cleanup that you might put here
+                                    # is not guaranteed to run.
                                 else:
                                     logger.debug(
                                         "Skipping frameset because of min_timestamp: %d < %d", frame0_linear, min_frame
                                     )
                                     self.total_framesets += 1
-                                del self.buffer[: self.n_threads]
                                 continue
 
                         if frame0.seq_id <= self.min_seq_id - self.n_threads:
@@ -1052,6 +1056,9 @@ class TiedArrayResampledVoltageReceiver:
 
     async def next_complete_frameset(self, min_timestamp: int | None = None) -> VDIFFrameset:
         """Listen until a single complete VDIF frameset is available, then return it."""
+        async with aclosing(self.complete_framesets(min_timestamp=min_timestamp)) as frameset_it:
+            async for frameset in frameset_it:
+                return frameset
         async for frameset in self.complete_framesets(min_timestamp=min_timestamp):
             return frameset
         raise RuntimeError("stream was shut down before we received a complete frameset")
