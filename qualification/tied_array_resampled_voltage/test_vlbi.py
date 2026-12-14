@@ -353,7 +353,7 @@ def impulse_location(magnitude: np.ndarray) -> float:
     return float(above[0] + above[-1]) / 2
 
 
-@pytest.mark.name("VLBI group delay compensation")
+@pytest.mark.name("VLBI delay compensation")
 @pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
 async def test_vlbi_delay_compensation(
     pdf_report: Reporter,
@@ -362,7 +362,9 @@ async def test_vlbi_delay_compensation(
     receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
     run_async: AsyncRunner,
 ) -> None:
-    """Measure group delay for one tone spacing, as a fraction of a channel."""
+    """Verify design goal R.MKE.VLBI.9.4."""
+    # The docstring is re-assigned after the function so that it can use an f-string.
+
     receiver = receive_tied_array_resampled_voltage
     # TODO(NGC-2186): Refactor `compute_tone_gain` away from the receiver to a utility function.
     b_receiver = receive_tied_array_channelised_voltage
@@ -398,7 +400,7 @@ async def test_vlbi_delay_compensation(
     await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[0], gain)
     await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[1], gain)
 
-    channels_keys = ["high", "low"]
+    channels_keys = ["low", "high"]
     n_pols = len(receiver.pol_ordering)
     # Each channel's polarisations are adjacent, build the index for each polarisation to thread index.
     # example: [0, 2] for X, [1, 3] for Y.
@@ -531,11 +533,6 @@ async def test_vlbi_delay_compensation(
             # Sample 0 is a dsim boundary, an integer number of comb periods from sync.
             offset = offset_from_peak(location)
             intervals[key] = np.array([offset])
-        for key in intervals.keys():
-            std = np.array([float(np.std(np.array(window_offsets.get(key)), ddof=1))])
-            pdf_report.detail(
-                f"Standard deviation of the impulse offset on the {key[0]} {key[1]} thread is {std[0] * 1e6:.3f} µs."
-            )
         return sample_times, sample_values, intervals
 
     async def plot_captured_windows(
@@ -543,24 +540,28 @@ async def test_vlbi_delay_compensation(
         sample_values: dict[tuple[str, str], np.ndarray],
         description: str,
     ) -> None:
-        """Plot the mean waveform of every channel and polarisation on one set of axes."""
-        span = float(np.max(next(iter(sample_times.values()))))
-        time_scale, time_unit = (1e3, "ms") if span >= 1e-3 else (1e6, "µs")
+        """Plot the mean waveform from 0 to ``4 * delay``, where the delay shifts are visible."""
+        t_max = 4 * delay
+        time_scale, time_unit = (1e3, "ms") if t_max >= 1e-3 else (1e6, "µs")
         fig = Figure(tight_layout=True)
         ax = fig.add_subplot()
         for channel in channels_keys:
             for pol in receiver.pol_ordering:
                 key = (channel, str(pol))
+                # Times are sorted from the dsim boundary, so the zoomed interval is a prefix.
+                end = int(np.searchsorted(sample_times[key], t_max, side="right"))
                 (line,) = ax.plot(
-                    sample_times[key] * time_scale, sample_values[key], linewidth=0.6, label=f"{channel} {pol}"
+                    sample_times[key][:end] * time_scale,
+                    sample_values[key][:end],
+                    label=f"{channel} {pol}",
                 )
+                # Threshold from the full window, matching the impulse search.
                 threshold = impulse_threshold(sample_values[key])
                 ax.axhline(threshold, color=line.get_color(), linestyle=":")
 
+        ax.set_xlim(0.0, t_max * time_scale)
         ax.set_xlabel(f"Time from dsim period ({time_unit})")
-        ax.set_ylabel("Sample")
         ax.set_title(f"Mean absolute value across windows ({description})")
-        # loc="best" searches every plotted point, which is very slow for waveforms this long.
         ax.legend(loc="upper right")
         await run_async(pdf_report.figure, fig)
 
