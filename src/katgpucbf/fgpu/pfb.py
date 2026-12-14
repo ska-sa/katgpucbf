@@ -20,14 +20,20 @@ These classes handle the operation of the GPU in performing the PFB-FIR part
 through a mako-templated kernel.
 """
 
+from collections.abc import Callable
 from importlib import resources
+from typing import TypedDict, cast
 
 import numpy as np
-from katsdpsigproc import accel
+from katsdpsigproc import accel, tune
 from katsdpsigproc.abc import AbstractCommandQueue, AbstractContext
 
-from .. import BYTE_BITS
+from .. import BYTE_BITS, N_POLS
 from . import DIG_SAMPLE_BITS_VALID, INPUT_CHUNK_PADDING
+
+
+class _TuningDict(TypedDict):
+    init_work_scale: int
 
 
 class PFBFIRTemplate:
@@ -84,6 +90,8 @@ class PFBFIRTemplate:
         128).
     """
 
+    autotune_version = 1
+
     def __init__(
         self,
         context: AbstractContext,
@@ -95,9 +103,12 @@ class PFBFIRTemplate:
         complex_input: bool = False,
         n_pols: int,
         total_power_spectra: int = 1,
+        tuning: _TuningDict | None = None,
     ) -> None:
         if taps <= 0:
             raise ValueError("taps must be at least 1")
+        if tuning is None:
+            tuning = self.autotune(context, taps, channels, input_sample_bits, complex_input)
         self.wgs = 128
         self.taps = taps
         self.channels = channels
@@ -105,6 +116,7 @@ class PFBFIRTemplate:
         self.unzip_factor = unzip_factor
         self.complex_input = complex_input
         self.n_pols = n_pols
+        self.init_work_scale = tuning["init_work_scale"]
         if complex_input:
             # Ensures that the given value definitely has no effect. Choosing 1
             # ensures that tests that it divides into other values are
@@ -140,6 +152,59 @@ class PFBFIRTemplate:
                 extra_dirs=[str(resource_dir)],
             )
         self.kernel = program.get_kernel("pfb_fir")
+
+    @classmethod
+    @tune.autotuner(test={"init_work_scale": 4})
+    def autotune(
+        cls, context: AbstractContext, taps: int, channels: int, input_sample_bits: int, complex_input: bool
+    ) -> _TuningDict:
+        """Determine tuning parameters."""
+        queue = context.create_tuning_command_queue()
+        step = channels if complex_input else 2 * channels
+        spectra = max(1, 32 * 1024 * 1024 // step)
+        samples = (spectra + taps - 1) * step
+        # We don't expect n_pols or unzip_factor to make a noticeable
+        # difference to tuning, so just tune for the expected case.
+        n_pols = N_POLS
+        unzip_factor = 4
+        total_power_spectra = 1048576 // channels
+        # Create one just to get buffer sizes and padding
+        dummy_fn = cls(
+            context,
+            taps,
+            channels,
+            input_sample_bits,
+            complex_input=complex_input,
+            n_pols=n_pols,
+            total_power_spectra=total_power_spectra,
+            tuning={"init_work_scale": 1},
+        ).instantiate(queue, samples, spectra)
+        dummy_fn.ensure_all_bound()
+        data = {"in": dummy_fn.buffer("in"), "out": dummy_fn.buffer("out"), "weights": dummy_fn.buffer("weights")}
+        if not complex_input:
+            data["total_power"] = dummy_fn.buffer("total_power")
+        # Just in case there is data-dependent timing
+        data["in"].zero(queue)
+        data["weights"].zero(queue)
+
+        def generate(init_work_scale: int) -> Callable[[int], float]:
+            with context:
+                fn = cls(
+                    context,
+                    taps,
+                    channels,
+                    input_sample_bits,
+                    unzip_factor=unzip_factor,
+                    complex_input=complex_input,
+                    n_pols=n_pols,
+                    total_power_spectra=total_power_spectra,
+                    tuning={"init_work_scale": init_work_scale},
+                ).instantiate(queue, samples, spectra)
+                fn.bind(**data)
+                return tune.make_measure(queue, fn)
+
+        tuning = tune.autotune(generate, init_work_scale=[1, 2, 3, 4, 6, 8, 10, 12, 16])
+        return cast(_TuningDict, tuning)
 
     def instantiate(
         self,
@@ -307,7 +372,7 @@ class PFBFIR(accel.Operation):
         # Try to ensure that each workitem has enough work to do to amortise
         # the overhead of loading the initial taps. Each workitem should
         # contribute to work_spectra outputs.
-        work_spectra = self.template.taps * 8
+        work_spectra = self.template.taps * self.template.init_work_scale
         # Number of workgroups along the time axis to match this
         groupsy = accel.divup(self.spectra, work_spectra)
         # Keep a minimum of 128K workitems (across all pols), to avoid starving

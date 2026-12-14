@@ -138,3 +138,26 @@ def test_pfb_fir_complex(context: AbstractContext, command_queue: AbstractComman
     fn.ensure_all_bound()
     h_out = _pfb_fir(fn, h_in, weights, CHANNELS)
     np.testing.assert_allclose(h_out, expected_out, rtol=1e-5, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "taps, channels, input_sample_bits, complex_input",
+    [
+        (16, 32768, 10, False),
+        (24, 1024, 6, False),
+        (8, 65536, 32, True),
+    ],
+)
+@pytest.mark.force_autotune
+def test_force_autotune(
+    context: AbstractContext, taps: int, channels: int, input_sample_bits: int, complex_input: bool
+) -> None:
+    """Test that autotuning runs successfully."""
+    pfb.PFBFIRTemplate(
+        context,
+        taps=taps,
+        channels=channels,
+        input_sample_bits=input_sample_bits,
+        complex_input=complex_input,
+        n_pols=2,
+    )
