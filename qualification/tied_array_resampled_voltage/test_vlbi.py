@@ -17,7 +17,9 @@
 """Test for tied-array-resampled-voltage stream."""
 
 import asyncio
+import contextlib
 import io
+import math
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -25,6 +27,7 @@ from math import ceil
 
 import numpy as np
 import pytest
+import xarray
 from baseband.vdif.header import VDIFHeader
 from matplotlib.figure import Figure
 from pytest_check import check
@@ -33,9 +36,14 @@ from katgpucbf.pytest_plugins.reporter import Reporter, plot_focus
 from katgpucbf.utils import TimeConverter
 from qualification.cbf import CBFRemoteControl
 from qualification.types import AsyncRunner
+from test.qualification.test_recv import BasebandVDIFFrame
 
-from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver
+from ..recv import TiedArrayChannelisedVoltageReceiver, TiedArrayResampledVoltageReceiver, VDIFFrameset
 
+CAPTURE_SECONDS = 10
+# Find the impulse above the noise floor by this many standard deviations.
+IMPULSE_THRESHOLD_SIGMA = 6
+DELAY_TOLERANCE = 2e-6  # seconds
 FRAMESETS_TO_CAPTURE = 10
 VGPU_SAMPLES_PER_FRAME = 32000
 STATION = "Me"
@@ -254,8 +262,6 @@ test_vlbi_vdif.__doc__ = f"""Test VDIF frame headers and output.
 
     Verification method
     -------------------
-    Verified by means of test. Collect ``FRAMESETS_TO_CAPTURE`` valid VDIF framesets.
-    Verify the number of threads in the framesets are correct.
     Collect {FRAMESETS_TO_CAPTURE} framesets. For each frame in each frameset, verify that:
 
     - EDV is 0.
@@ -265,4 +271,330 @@ test_vlbi_vdif.__doc__ = f"""Test VDIF frame headers and output.
     - There are {VGPU_SAMPLES_PER_FRAME} samples.
     - There are 2 bits per sample.
     - The number of seconds since the reference epoch is no more than 186 days.
+    """
+
+
+def dsim_start_sample(
+    from_timestamp: float,
+    sync_time: float,
+    scale_factor_timestamp: float,
+    dsim_period: int,
+    sample_rate: float,
+) -> int:
+    """Output sample index of the next dsim period boundary at or after `from_timestamp`.
+
+    The dsim waveform repeats every `dsim_period` ADC samples and impulses are located
+    at multiples of that period measured from `sync_time`.
+
+    Parameters
+    ----------
+    from_timestamp
+        UNIX time to start from.
+    sync_time
+        UNIX time of ADC sample 0.
+    scale_factor_timestamp
+        ADC samples per second.
+    dsim_period
+        Dsim waveform period in ADC samples.
+    sample_rate
+        VLBI output samples per second.
+
+    Returns
+    -------
+    int
+        Output sample index of the next dsim period boundary at or after `from_timestamp`.
+    """
+    adc = (from_timestamp - sync_time) * scale_factor_timestamp
+    boundary = math.ceil(adc / dsim_period) * dsim_period
+    start = (boundary - adc) * sample_rate / scale_factor_timestamp
+    return max(0, math.ceil(start - 1e-6))
+
+
+def seek_thread_samples(
+    framesets: list[VDIFFrameset],
+    start: int,
+    n_samples: int,
+) -> list[np.ndarray] | None:
+    """Return ``n_samples`` per thread from a list of framesets.
+
+    Parameters
+    ----------
+    framesets
+        Framesets covering the dsim start sample and the samples after it.
+    start
+        Sample index to start from.
+    n_samples
+        Number of output samples to return from the start.
+
+    Returns
+    -------
+    list[np.ndarray] | None
+        Samples split by thread, or ``None`` when the framesets do not cover
+        the dsim start sample and ``n_samples`` after it.
+    """
+    per_thread_id: list = [[] for _ in range(len(framesets[0].frames))]
+    for frameset in framesets:
+        for k, vdif_frame in enumerate(frameset.frames):
+            frame = BasebandVDIFFrame.fromfile(io.BytesIO(vdif_frame.raw_frame))
+            per_thread_id[k].append(np.reshape(frame.data, -1))
+    thread_samples = [np.concatenate(parts) for parts in per_thread_id]
+    if start + n_samples > len(thread_samples[0]):
+        raise ValueError("not enough samples to return")
+    return [samples[start : start + n_samples] for samples in thread_samples]
+
+
+def impulse_threshold(magnitude: xarray.DataArray) -> xarray.DataArray:
+    """Magnitude above which a sample belongs to the impulse.
+
+    The threshold is computed separately for each channel and polarisation.
+    """
+    return magnitude.mean("sample") + IMPULSE_THRESHOLD_SIGMA * magnitude.std("sample")
+
+
+def impulse_location(magnitude: xarray.DataArray) -> xarray.DataArray:
+    """Sample index of the impulse in each channel and polarisation.
+
+    For each channel and polarisation, the impulse is the samples whose magnitude
+    is more than ``IMPULSE_THRESHOLD_SIGMA`` standard deviations above that
+    waveform's mean magnitude. It is located midway between the first and last of
+    them, or at the largest magnitude if no sample is that far above the mean.
+    """
+    above = magnitude > impulse_threshold(magnitude)
+    sample_index = xarray.DataArray(np.arange(magnitude.sizes["sample"]), dims=("sample",))
+    first = sample_index.where(above).min("sample")
+    last = sample_index.where(above).max("sample")
+    location = (first + last) / 2
+    return location.where(above.any("sample"), magnitude.argmax("sample"))
+
+
+@pytest.mark.name("VLBI delay compensation")
+@pytest.mark.no_capture_start("gpucbf.tied_array_resampled_voltage")
+async def test_vlbi_delay_compensation(
+    pdf_report: Reporter,
+    cbf: CBFRemoteControl,
+    receive_tied_array_resampled_voltage: TiedArrayResampledVoltageReceiver,
+    receive_tied_array_channelised_voltage: TiedArrayChannelisedVoltageReceiver,
+    run_async: AsyncRunner,
+) -> None:
+    """Verify design goal R.MKE.VLBI.9.4."""
+    # The docstring is re-assigned after the function so that it can use an f-string.
+
+    receiver = receive_tied_array_resampled_voltage
+    # TODO(NGC-2186): Refactor `compute_tone_gain` away from the receiver to a utility function.
+    b_receiver = receive_tied_array_channelised_voltage
+    pcc = cbf.product_controller_client
+    # filter-group-delay is in ADC samples; vlbi-delay is in seconds.
+    delay_samples = cbf.init_sensors["antenna-channelised-voltage.filter-group-delay"].value
+    delay = delay_samples / b_receiver.adc_sample_rate
+
+    dsim_names = cbf.dsim_names
+    dsim_period = int(cbf.init_sensors[f"{dsim_names[0]}.max-period"].value)
+    dsim_resolution = b_receiver.adc_sample_rate / dsim_period  # in Hz
+    receiver_sample_rate = receiver.frame_rate * receiver.n_samples_per_frame
+    # One dsim period is not an integer number of VLBI samples, so round to the nearest sample.
+    n_samples = round(dsim_period * receiver_sample_rate / receiver.scale_factor_timestamp)
+    assert n_samples > 2  # todo: find the correct factor to verify that the frequency resolution is good enough.
+    assert len(cbf.dsim_names) == 1
+    gain = b_receiver.compute_tone_gain(1, 80)
+
+    pdf_report.step("Setup dsim signals and gains.")
+    # set a positive delay so the first comb period is inside the window without measuring the ringing instead.
+    dsim_signals = f"signal=delay(comb(0.8, {dsim_resolution}), {int(-2 * delay_samples)})+wgn(0.0001); signal;signal;"
+    async with asyncio.TaskGroup() as tg:
+        pdf_report.detail(f"Creating comb signal at {dsim_resolution} Hz.")
+        for dsim_name in dsim_names:
+            tg.create_task(pcc.request("dsim-signals", dsim_name, dsim_signals))
+        tg.create_task(cbf.product_controller_client.request("gain-all", "antenna-channelised-voltage", 0))
+        tg.create_task(cbf.product_controller_client.request("gain-all", "wideband-antenna-channelised-voltage", 0))
+        tg.create_task(pcc.request("vlbi-delay", receiver.stream_name, 0))
+
+    pdf_report.detail(
+        f"Setting gain for {len(b_receiver.input_labels)} antenna-channelised-voltage streams to {gain:.3f}."
+    )
+    await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[0], gain)
+    await pcc.request("gain", "antenna-channelised-voltage", b_receiver.input_labels[1], gain)
+
+    channels_keys = ["low", "high"]
+    n_pols = len(receiver.pol_ordering)
+    # Each channel's polarisations are adjacent, build the index for each polarisation to thread index.
+    # example: [0, 2] for X, [1, 3] for Y.
+    pol_channel_indices = [
+        [base + channel_i * n_pols for channel_i in range(len(channels_keys))] for base in range(n_pols)
+    ]
+
+    def samples_for_window(
+        framesets: list[VDIFFrameset],
+        start: int,
+    ) -> xarray.DataArray | None:
+        """Return the samples of one window, split by channel and polarisation.
+
+        ``None`` means the window was dropped because frames were skipped.
+        """
+        skipped = np.array(
+            [  # only care about frames skipped inside the window
+                framesets[i + 1].timestamp.linear - framesets[i].timestamp.linear - 1 for i in range(len(framesets) - 1)
+            ]
+        )
+        if np.any(skipped > 0):
+            return None
+        thread_samples = seek_thread_samples(
+            framesets,
+            start,
+            n_samples,
+        )
+        if thread_samples is None:
+            return None
+        data = np.empty((n_pols, len(channels_keys), n_samples), dtype=np.float64)
+        for pol_i, _pol in enumerate(receiver.pol_ordering):
+            for chan_i, _channel in enumerate(channels_keys):
+                data[pol_i, chan_i] = np.reshape(thread_samples[pol_channel_indices[pol_i][chan_i]], -1)
+        return xarray.DataArray(
+            data,
+            dims=("pol", "channel", "sample"),
+            coords={"pol": receiver.pol_ordering, "channel": channels_keys},
+        )
+
+    async def measure_and_plot_delays(
+        origin: float,
+    ) -> np.ndarray:
+        """Capture windows that each start on a dsim period boundary.
+
+        Measurements continue until ``CAPTURE_SECONDS`` of samples have been
+        analysed. The averaged waveform is one sample axis per polarisation and
+        channel. The returned offsets are the impulse location of that waveform,
+        in seconds from the dsim-period start, with the same polarisation and
+        channel order.
+
+        Parameters
+        ----------
+        origin
+            UNIX time of the first sample to capture.
+
+        Returns
+        -------
+        np.ndarray
+            Impulse offsets with shape ``(pol, channel)``.
+        """
+        envelopes: xarray.DataArray = xarray.DataArray(
+            np.empty((n_pols, len(channels_keys), n_samples), dtype=np.float64),
+            dims=("pol", "channel", "sample"),
+            coords={"pol": receiver.pol_ordering, "channel": channels_keys},
+        )
+        window_duration = n_samples / receiver_sample_rate
+        n_windows = math.ceil(CAPTURE_SECONDS / window_duration)
+        pdf_report.detail(f"Measure from dsim period start until {CAPTURE_SECONDS * 1e3:.3f} ms has elapsed.")
+        elapsed = 0.0
+        windows_lost = 0
+        time_converter = TimeConverter(receiver.sync_time, receiver.scale_factor_timestamp)
+        min_timestamp = round(time_converter.unix_to_adc(origin))
+        async with contextlib.aclosing(receiver.complete_framesets(min_timestamp=min_timestamp)) as framesets_generator:
+            collected: list[VDIFFrameset] = []
+            async for frameset in framesets_generator:
+                if collected and frameset.timestamp.seconds != collected[0].timestamp.seconds:
+                    collected.clear()
+                collected.append(frameset)
+                start = dsim_start_sample(
+                    collected[0].timestamp.timestamp.unix,
+                    receiver.sync_time,
+                    receiver.scale_factor_timestamp,
+                    dsim_period,
+                    receiver_sample_rate,
+                )
+                if len(collected) * receiver.n_samples_per_frame < start + n_samples:
+                    continue
+                window_samples = await run_async(samples_for_window, collected, start)
+                if window_samples is None:
+                    windows_lost += 1
+                else:
+                    # Because the impulse is wobbling both positive and negative,
+                    # np.abs prevents the averaging from cancelling itself out.
+                    window_samples_abs = np.abs(window_samples.as_numpy())
+                    envelopes += window_samples_abs
+                    elapsed += window_duration
+
+                collected = []
+                if elapsed >= CAPTURE_SECONDS:
+                    break
+        assert elapsed >= CAPTURE_SECONDS, "capture ended before CAPTURE_SECONDS elapsed"
+        pdf_report.detail(f"Captured {n_windows} windows, {n_samples} samples each, synced to the dsim period.")
+        if windows_lost > 0:
+            pdf_report.detail(f"Lost {windows_lost} windows due to skipped frames.")
+        assert envelopes is not None
+        envelopes = envelopes / n_windows
+
+        t_max = 6 * abs(delay)
+        time_scale, time_unit = (1e3, "ms") if t_max >= 1e-3 else (1e6, "µs")
+        fig = Figure(tight_layout=True)
+        ax = fig.add_subplot()
+
+        locations = await run_async(impulse_location, envelopes)
+        for key, waveform in envelopes.groupby(["pol", "channel"]):
+            values = np.asarray(waveform.squeeze().values)
+            sample_times = np.arange(values.size) / receiver_sample_rate
+            # Plot every 10th sample of that window.
+            end = int(np.searchsorted(sample_times, t_max, side="right"))
+            (line,) = ax.plot(
+                sample_times[:end:10] * time_scale,
+                values[:end:10],
+                label=f"{key[0]} {key[1]}",
+                linewidth=0.6,
+            )
+            # Threshold from the full window, matching the impulse search.
+            threshold = impulse_threshold(waveform.squeeze())
+            ax.axhline(float(threshold), color=line.get_color(), linestyle=":")
+
+        ax.set_xlim(0.0, t_max * time_scale)
+        ax.set_xlabel(f"Time from dsim period ({time_unit})")
+        ax.set_title("Mean absolute value across windows")
+        ax.legend(loc="upper right")
+        await run_async(pdf_report.figure, fig)
+        return np.asarray(locations.values, dtype=np.float64) / receiver_sample_rate
+
+    await pcc.request("capture-start", receiver.stream_name)
+    pdf_report.step("Measure unadjusted delays.")
+    time_converter = TimeConverter(receiver.sync_time, receiver.scale_factor_timestamp)
+    origin = time_converter.adc_to_unix(await cbf.steady_state_timestamp())
+
+    unadjusted_intervals = await measure_and_plot_delays(origin)
+
+    # vlbi-delay is rejected while a capture is running.
+    await pcc.request("capture-stop", receiver.stream_name)
+    receiver.buffer.clear()
+    receiver.last_frameset_timestamp = None
+
+    pdf_report.step("Measure adjusted delays.")
+    pdf_report.detail(f"Set vlbi-delay to {delay * 1e6:.3f} µs, delay expected.")
+
+    await pcc.request("vlbi-delay", receiver.stream_name, delay)
+    await pcc.request("capture-start", receiver.stream_name)
+    # vlbi-delay does not move steady-state-timestamp
+    origin = await cbf.dsim_time()
+    adjusted_intervals = await measure_and_plot_delays(origin)
+
+    pdf_report.step(f"Check the adjusted values are within {DELAY_TOLERANCE * 1e6:.3f} µs of the expected value.")
+    with check:
+        adjusted_vals = adjusted_intervals
+        unadjusted_vals = unadjusted_intervals
+
+        np.testing.assert_allclose(unadjusted_vals, -3 * delay, atol=DELAY_TOLERANCE)
+        pdf_report.detail(
+            f"Unadjusted values are correctly delayed by {-3 * delay * 1e6:.3f} µs "
+            f"within {DELAY_TOLERANCE * 1e6:.3f} µs."
+        )
+
+        np.testing.assert_allclose(adjusted_vals, -2 * delay, atol=DELAY_TOLERANCE)
+        pdf_report.detail(
+            f"Adjusted values are correctly delayed by {-2 * delay * 1e6:.3f} µs within {DELAY_TOLERANCE * 1e6:.3f} µs."
+        )
+
+
+test_vlbi_delay_compensation.__doc__ = f"""Test group delay compensation.
+
+    Verification method
+    -------------------
+    Generate a delayed impulse every dsim period, with vlbi-delay at zero, measure each
+    impulse over windows of one dsim period and average over {CAPTURE_SECONDS * 1e3:.3f} ms. Repeat for delay
+    vlbi-delay set equal to the group-delay. The difference between the two values should be within
+    {DELAY_TOLERANCE * 1e6:.3f} µs. A constant delay is required to prevent the impulse from being on both sides
+    of the dsim period boundary.
     """

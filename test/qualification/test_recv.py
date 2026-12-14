@@ -203,6 +203,16 @@ def mock_cbf() -> CBFRemoteControl:
             initial_status=Sensor.Status.NOMINAL,
         )
     )
+    cbf.init_sensors.add(
+        Sensor(
+            float,
+            "stream0.pass-bandwidth",
+            "Pass bandwidth",
+            "Hz",
+            default=56e6,
+            initial_status=Sensor.Status.NOMINAL,
+        )
+    )
     src_streams = ["tied-array-channelised-voltage-0x", "tied-array-channelised-voltage-0y"]
     for src_stream in src_streams:
         cbf.init_sensors.add(
