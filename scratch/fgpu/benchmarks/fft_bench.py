@@ -18,6 +18,7 @@
 
 import argparse
 import functools
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -68,7 +69,7 @@ def backend_vkfft(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--size", type=int, default=65536)
-    parser.add_argument("--batches", type=int, default=256)
+    parser.add_argument("--batches", type=int, default=2048)
     parser.add_argument("--mode", choices=["r2c", "c2c"], default="r2c")
     parser.add_argument("--passes", type=int, default=10)
     parser.add_argument("--backend", choices=["katsdpsigproc", "vkfft"], default="katsdpsigproc")
@@ -83,6 +84,9 @@ def main() -> None:
         dtype_dest = np.complex64
         shape_src = (args.batches, args.size)
         shape_dest = (args.batches, args.size if args.mode == "c2c" else args.size // 2 + 1)
+        src_bytes = args.batches * args.size * np.dtype(dtype_src).itemsize
+        if src_bytes < context.device.cache_size:
+            warnings.warn("Source is smaller than device cache: results may not be representative", stacklevel=0)
         fn = globals()[f"backend_{args.backend}"](context, command_queue, dtype_src, dtype_dest, shape_src, shape_dest)
         fn()  # Warmup pass
         start = command_queue.enqueue_marker()

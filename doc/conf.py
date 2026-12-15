@@ -58,8 +58,8 @@ class DummyFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         module.__getattr__ = _getattr
 
 
-# Allow docs to be built even if pycuda or CUDA are not installed
-sys.meta_path.insert(0, DummyFinder(["katsdpsigproc.cuda", "cupy", "cupyx", "vkgdr"]))
+# Allow docs to be built even if CUDA-related packages are not installed
+sys.meta_path.insert(0, DummyFinder(["katsdpsigproc.cuda", "cuda", "cupy", "cupyx", "vkgdr"]))
 sys.path.insert(0, os.path.abspath("."))
 
 # -- Project information -----------------------------------------------------
