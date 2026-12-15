@@ -81,6 +81,9 @@ This might not give enough parallelism, particularly for small channel counts,
 so in fact each column in split into sections and a separate work-item is used
 for each section. There is a trade-off here as samples at the boundaries
 between sections need to be loaded by both work-items, leading to overheads.
+However, in many cases the L2 cache mitigates these overheads, and it is
+possible to have each thread compute only a small number of outputs. The
+actual amount of work per thread is auto-tuned for the specific GPU.
 
 Registers are used to hold both the sliding window and the weights, which
 leads to significant register pressure. This reduces occupancy and leads to

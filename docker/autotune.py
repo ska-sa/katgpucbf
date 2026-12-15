@@ -26,7 +26,10 @@ import tempfile
 
 import katsdpsigproc.accel
 
+from katgpucbf import N_POLS
+from katgpucbf.fgpu import DIG_SAMPLE_BITS_VALID
 from katgpucbf.fgpu.ddc import DDCTemplate
+from katgpucbf.fgpu.pfb import PFBFIRTemplate
 
 
 def main() -> None:  # noqa: D103
@@ -54,6 +57,15 @@ def main() -> None:  # noqa: D103
         should_delete = True
         try:
             os.environ["KATSDPSIGPROC_TUNE_DB"] = temp_db.name
+
+            for taps in [1, 2, 4, 6, 8, 12, 16, 24, 32]:
+                for channels in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]:
+                    # Wideband
+                    for input_sample_bits in DIG_SAMPLE_BITS_VALID:
+                        PFBFIRTemplate(context, taps, channels, input_sample_bits, n_pols=N_POLS, complex_input=False)
+                    # Narrowband
+                    PFBFIRTemplate(context, taps, channels, 32, n_pols=N_POLS, complex_input=True)
+
             for taps_ratio in range(8, 33):
                 for subsampling in [2, 4, 8, 16, 32, 64, 128]:
                     for input_sample_bits in range(2, 17):
