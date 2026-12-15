@@ -24,7 +24,10 @@ root directory of the repository and run
 
 .. code:: sh
 
-   pip install ".[gpu]"
+   pip install ".[gpu,cuda13]"
+
+If your system only has CUDA 12 installed, use ``cuda12`` in the command
+instead.
 
 Note that if you are planning to do development on katgpucbf, you should refer
 to the :doc:`Developers' guide <dev-guide>`.

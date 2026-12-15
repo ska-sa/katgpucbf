@@ -338,9 +338,8 @@ class Chunk:
             functools.partial(
                 self._inc_counters,
                 len(send_futures),  # Increment counters for as many calls to async_send_heaps
-                # Get rid of 'batch' and 'beam' dimensions (ignore is because
-                # mypy doesn't know the number of dimensions)
-                self.data.shape[2:],  # type: ignore[arg-type]
+                # Get rid of 'batch' and 'beam' dimensions
+                self.data.shape[2:],
                 self.data.dtype,
                 send_enabled,
                 send_stream.output_names,
@@ -494,8 +493,6 @@ class BSend(Send):
         chunk = await self._chunks_queue.get()
         try:
             await chunk.future
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.exception("Error sending chunk")
         return chunk
