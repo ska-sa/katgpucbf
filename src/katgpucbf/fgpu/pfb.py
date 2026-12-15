@@ -105,6 +105,7 @@ class PFBFIRTemplate:
         self.unzip_factor = unzip_factor
         self.complex_input = complex_input
         self.n_pols = n_pols
+        self.channel_blocks = max(1, 2 * channels // 2048)
         if complex_input:
             # Ensures that the given value definitely has no effect. Choosing 1
             # ensures that tests that it divides into other values are
@@ -130,6 +131,7 @@ class PFBFIRTemplate:
                 {
                     "wgs": self.wgs,
                     "taps": self.taps,
+                    "channel_blocks": self.channel_blocks,
                     "channels": channels,
                     "input_sample_bits": input_sample_bits,
                     "unzip_factor": unzip_factor,
@@ -307,7 +309,7 @@ class PFBFIR(accel.Operation):
         # Try to ensure that each workitem has enough work to do to amortise
         # the overhead of loading the initial taps. Each workitem should
         # contribute to work_spectra outputs.
-        work_spectra = self.template.taps * 8
+        work_spectra = self.template.taps
         # Number of workgroups along the time axis to match this
         groupsy = accel.divup(self.spectra, work_spectra)
         # Keep a minimum of 128K workitems (across all pols), to avoid starving
@@ -345,9 +347,10 @@ class PFBFIR(accel.Operation):
                 np.int32(total_power_buffer.padded_shape[1]),
             ]
 
+        channel_blocks = self.template.channel_blocks
         self.command_queue.enqueue_kernel(
             self.template.kernel,
             kernel_args,
-            global_size=(real_step, groupsy, self.template.n_pols),
+            global_size=(real_step // channel_blocks, groupsy, self.template.n_pols * channel_blocks),
             local_size=(self.template.wgs, 1, 1),
         )

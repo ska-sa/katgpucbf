@@ -19,6 +19,7 @@
 #define WGS ${wgs}
 #define TAPS ${taps}
 #define CHANNELS ${channels}
+#define CHANNEL_BLOCKS ${channel_blocks}
 #define TOTAL_POWER_SPECTRA ${total_power_spectra}
 #define UNZIP_FACTOR ${unzip_factor}
 #define INPUT_SAMPLE_BITS ${input_sample_bits}
@@ -89,7 +90,9 @@ KERNEL REQD_WORK_GROUP_SIZE(WGS, 1, 1) void pfb_fir(
     const unsigned int step = 2 * CHANNELS;
     // Figure out where our thread block has to work.
     int group_y = get_group_id(1) * stepy;
-    int pol = get_group_id(2);
+    int group_z = get_group_id(2);
+    int pol = group_z / CHANNEL_BLOCKS;
+    int channel_offset = group_z % CHANNEL_BLOCKS * (step / CHANNEL_BLOCKS);
     int in_offset;
     switch (pol)
     {
@@ -103,7 +106,7 @@ KERNEL REQD_WORK_GROUP_SIZE(WGS, 1, 1) void pfb_fir(
     // Figure out where this thread has to work.
     int lid = get_local_id(0);
     // pos is the position within the step (i.e. spectrum) that this thread will work on.
-    int pos = get_group_id(0) * WGS + lid;
+    int pos = get_group_id(0) * WGS + channel_offset + lid;
 
     // can't skip individual (input) samples with pointer arithmetic, so track in_offset
     in_offset += group_y * step + pos;
